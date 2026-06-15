@@ -32,6 +32,8 @@ D=${MIFIR_SLIDE_DIR:-${BASE}/slides_skygrid}
 # geometry), 1 is the full-resolution run (129 slides).
 SLIDE_SHIFT=${MIFIR_SLIDE_SHIFT:-16}
 mkdir -p "$D"
+source "${HERE}/_harness_lib.sh"
+assert_correctness_env
 
 EVENT=1187008882
 SR=2048
@@ -50,12 +52,14 @@ echo "================ node: $(hostname)  date: $(date) ================"
 [ -f "${BASE}/fine_bank.hdf" ] || { echo "ERROR: build ${BASE}/fine_bank.hdf first"; exit 1; }
 
 echo ">> [$(date +%T)] Creating 3-point sky grid"
-python3 -c "from pycbc.tmpltbank.sky_grid import SkyGrid; ra=float('${RA}'); dec=float('${DEC}'); SkyGrid([ra, ra+0.01, ra-0.01], [dec, dec+0.01, dec-0.01], ['H1','L1'], ${EVENT}).write_to_file('${D}/sky_grid.hdf')"
+run_required python3 -c "from pycbc.tmpltbank.sky_grid import SkyGrid; ra=float('${RA}'); dec=float('${DEC}'); SkyGrid([ra, ra+0.01, ra-0.01], [dec, dec+0.01, dec-0.01], ['H1','L1'], ${EVENT}).write_to_file('${D}/sky_grid.hdf')"
+require_file "${D}/sky_grid.hdf"
 
 echo ">> [$(date +%T)] Creating injection"
-python3 ${REPO}/bin/pycbc_create_injections \
+run_required python3 ${REPO}/bin/pycbc_create_injections \
     --config-files ${HERE}/injection.ini --ninjections 1 --seed 1234 \
     --output-file ${D}/injection.hdf --force
+require_file "${D}/injection.hdf"
 
 COMMON_ARGS="--instruments H1 L1 --projection standard \
   --trigger-time ${EVENT} --sky-grid ${D}/sky_grid.hdf \
@@ -73,7 +77,12 @@ COMMON_ARGS="--instruments H1 L1 --projection standard \
 FIR_ARGS="--bank-file ${BASE}/ratio_bank.hdf --fir-length 4096 --batch-size 64 \
   --template-normalization-method precalculated_sigma"
 
-rc=0
+new_run_stamp "$D" "${D}/brute_slides_sky.hdf" "${D}/fir_slides_sky.hdf"
+if [ "$rc" -ne 0 ]; then
+  echo ">> setup failed (rc=$rc) -- skipping search and comparison"
+  echo "================ done: $(date)  (exit ${rc}) ================"
+  exit ${rc}
+fi
 
 echo ">> [$(date +%T)] Brute pycbc_multi_inspiral (slides + sky grid)"
 python3 ${REPO}/bin/pycbc_multi_inspiral $COMMON_ARGS \
@@ -87,6 +96,8 @@ python3 ${REPO}/bin/pycbc_multi_inspiral_fir $COMMON_ARGS \
     || { echo "ERROR: FIR run failed"; rc=1; }
 
 echo ">> [$(date +%T)] Comparing FIR vs brute"
+require_new_output "${D}/brute_slides_sky.hdf"
+require_new_output "${D}/fir_slides_sky.hdf"
 python3 ${HERE}/compare_triggers.py \
     --brute ${D}/brute_slides_sky.hdf --fir ${D}/fir_slides_sky.hdf \
     --tolerance 0.02 --report-snr 15 \
@@ -98,11 +109,11 @@ python3 ${HERE}/compare_triggers.py \
 # job 962187: same loud trigger, same slide, neighboring bin). The gated
 # version of this check runs on the non-degenerate grid in
 # run_slides_skygrid_wide.sbatch.
-echo ">> [$(date +%T)] Slide/sky metadata recovery (report only, not gated)"
+echo ">> [$(date +%T)] Slide/sky metadata recovery (REPORT ONLY, not gated)"
 python3 ${HERE}/compare_trigger_metadata.py \
     --brute ${D}/brute_slides_sky.hdf --fir ${D}/fir_slides_sky.hdf \
     --report-snr 15 --sky-tolerance 1e-6 \
-    || echo "NOTE: metadata mismatch on near-degenerate grid (not gated here)"
+    || echo "REPORT ONLY: metadata mismatch on near-degenerate grid (not gated here; the gated metadata check runs on the wide grid in run_slides_skygrid_wide.sbatch)"
 
 echo "================ done: $(date)  (exit ${rc}) ================"
 exit ${rc}

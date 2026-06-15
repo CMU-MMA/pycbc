@@ -29,6 +29,8 @@ HERE=${REPO}/test/multi_inspiral_fir
 BASE=/hildafs/projects/phy220048p/xhall/scratch/mifir
 D=${MIFIR_SKYWIDE_DIR:-${BASE}/slides_skygrid_wide}
 mkdir -p "$D"
+source "${HERE}/_harness_lib.sh"
+assert_correctness_env
 
 EVENT=1187008882
 SR=2048
@@ -49,12 +51,14 @@ echo "================ node: $(hostname)  date: $(date) ================"
 [ -f "${BASE}/fine_bank.hdf" ] || { echo "ERROR: build ${BASE}/fine_bank.hdf first"; exit 1; }
 
 echo ">> [$(date +%T)] Creating 3-point sky grid (offset ${SKY_OFFSET} rad)"
-python3 -c "from pycbc.tmpltbank.sky_grid import SkyGrid; ra=float('${RA}'); dec=float('${DEC}'); off=float('${SKY_OFFSET}'); SkyGrid([ra, ra+off, ra-off], [dec, dec+off, dec-off], ['H1','L1'], ${EVENT}).write_to_file('${D}/sky_grid.hdf')"
+run_required python3 -c "from pycbc.tmpltbank.sky_grid import SkyGrid; ra=float('${RA}'); dec=float('${DEC}'); off=float('${SKY_OFFSET}'); SkyGrid([ra, ra+off, ra-off], [dec, dec+off, dec-off], ['H1','L1'], ${EVENT}).write_to_file('${D}/sky_grid.hdf')"
+require_file "${D}/sky_grid.hdf"
 
 echo ">> [$(date +%T)] Creating injection"
-python3 ${REPO}/bin/pycbc_create_injections \
+run_required python3 ${REPO}/bin/pycbc_create_injections \
     --config-files ${HERE}/injection.ini --ninjections 1 --seed 1234 \
     --output-file ${D}/injection.hdf --force
+require_file "${D}/injection.hdf"
 
 COMMON_ARGS="--instruments H1 L1 --projection standard \
   --trigger-time ${EVENT} --sky-grid ${D}/sky_grid.hdf \
@@ -72,7 +76,12 @@ COMMON_ARGS="--instruments H1 L1 --projection standard \
 FIR_ARGS="--bank-file ${BASE}/ratio_bank.hdf --fir-length 4096 --batch-size 64 \
   --template-normalization-method precalculated_sigma"
 
-rc=0
+new_run_stamp "$D" "${D}/brute_slides_sky.hdf" "${D}/fir_slides_sky.hdf"
+if [ "$rc" -ne 0 ]; then
+  echo ">> setup failed (rc=$rc) -- skipping search and comparison"
+  echo "================ done: $(date)  (exit ${rc}) ================"
+  exit ${rc}
+fi
 
 echo ">> [$(date +%T)] Brute pycbc_multi_inspiral"
 python3 ${REPO}/bin/pycbc_multi_inspiral $COMMON_ARGS \
@@ -86,6 +95,8 @@ python3 ${REPO}/bin/pycbc_multi_inspiral_fir $COMMON_ARGS \
     || { echo "ERROR: FIR run failed"; rc=1; }
 
 echo ">> [$(date +%T)] Comparing SNR"
+require_new_output "${D}/brute_slides_sky.hdf"
+require_new_output "${D}/fir_slides_sky.hdf"
 python3 ${HERE}/compare_triggers.py \
     --brute ${D}/brute_slides_sky.hdf --fir ${D}/fir_slides_sky.hdf \
     --tolerance 0.02 --report-snr 15 \

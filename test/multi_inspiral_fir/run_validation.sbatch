@@ -33,6 +33,8 @@ REPO=/hildafs/home/xhall/GitHub/pycbc
 HERE=${REPO}/test/multi_inspiral_fir
 D=${MIFIR_DIR:-/hildafs/projects/phy220048p/xhall/scratch/mifir}
 mkdir -p "$D"
+source "${HERE}/_harness_lib.sh"
+assert_correctness_env
 
 EVENT=1187008882
 SR=2048
@@ -51,13 +53,14 @@ echo "================ node: $(hostname)  date: $(date) ================"
 # --- 1. Build the ratio bank (skip if already present) ---
 if [ ! -f "${D}/ratio_bank.hdf" ]; then
   echo ">> [$(date +%T)] Building ratio bank"
-  python3 ${REPO}/bin/pycbc_fir_bank \
+  run_required python3 ${REPO}/bin/pycbc_fir_bank \
       --coarse-bank ${D}/coarse_bank.hdf --fine-bank ${D}/fine_bank.hdf \
       --output-file ${D}/ratio_bank.hdf \
       --f-low ${FLOW} --sample-rate ${SR} --delta-f 0.01 \
       --n-taps 251 --max-taps 511 --tap-step 100 --min-match 0.99 \
       --search-depth 2 --decimation-factor 64 \
       --psd-model ${PSD_MODEL} --n-processes 16
+  require_file "${D}/ratio_bank.hdf"
   echo ">> [$(date +%T)] ratio bank built"
 else
   echo ">> ratio bank already present, skipping build"
@@ -65,9 +68,10 @@ fi
 
 # --- 2. Injection ---
 echo ">> [$(date +%T)] Creating injection"
-python3 ${REPO}/bin/pycbc_create_injections \
+run_required python3 ${REPO}/bin/pycbc_create_injections \
     --config-files ${HERE}/injection.ini --ninjections 1 \
     --output-file ${D}/injection.hdf --force
+require_file "${D}/injection.hdf"
 
 COMMON_ARGS="--instruments H1 L1 --projection standard \
   --trigger-time ${EVENT} --ra ${RA} --dec ${DEC} \
@@ -82,10 +86,16 @@ COMMON_ARGS="--instruments H1 L1 --projection standard \
   --sngl-snr-threshold 3.0 --nifo-sngl-snr-threshold 2 --coinc-threshold 0.0 \
   --cluster-method window --cluster-window 0.1 --processing-scheme cpu"
 
-# Track failures across all steps; the job exits nonzero (Slurm FAILED) if any
-# executable crashes or any gate fails. We do NOT use `set -e` so that all
-# results are printed even when an early step fails, but `rc` is the verdict.
-rc=0
+# rc (the verdict) is initialized in _harness_lib.sh, BEFORE any setup step, so a
+# failed bank build or injection is already recorded. We do NOT use `set -e` so
+# all results print, but the job exits nonzero (Slurm FAILED) if rc != 0.
+# Clear stale trigger files, then abort the expensive search if setup failed.
+new_run_stamp "$D" "${D}/brute_triggers.hdf" "${D}/fir_triggers.hdf"
+if [ "$rc" -ne 0 ]; then
+  echo ">> setup failed (rc=$rc) -- skipping search and comparison"
+  echo "================ done: $(date)  (exit ${rc}) ================"
+  exit ${rc}
+fi
 
 # --- 3. Brute-force baseline ---
 echo ">> [$(date +%T)] Brute pycbc_multi_inspiral"
@@ -102,6 +112,8 @@ python3 ${REPO}/bin/pycbc_multi_inspiral_fir $COMMON_ARGS \
 
 # --- 5. Compare (gate) ---
 echo ">> [$(date +%T)] Comparing FIR vs brute"
+require_new_output "${D}/brute_triggers.hdf"
+require_new_output "${D}/fir_triggers.hdf"
 python3 ${HERE}/compare_triggers.py \
     --brute ${D}/brute_triggers.hdf --fir ${D}/fir_triggers.hdf \
     --tolerance 0.02 || { echo "GATE FAILED"; rc=1; }

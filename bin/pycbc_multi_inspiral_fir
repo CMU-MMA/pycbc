@@ -95,14 +95,33 @@ def slide_limiter(n_ifos, slide_shift, segment_length):
 time_init = time.time()
 parser = argparse.ArgumentParser(description=__doc__)
 add_common_pycbc_options(parser)
-parser.add_argument("--output", type=str, required=True,
-                    help="Path to the output file.")
+parser.add_argument("--output", type=str,
+                    help="Path to the output file (single-shard mode). Exactly "
+                         "one of --output / --outputs is required.")
+parser.add_argument("--outputs", nargs="+", type=str,
+                    help="Per-shard output file paths -- one per --bank-files "
+                         "entry, in the same order (multi-shard / read-once "
+                         "mode). The shard-independent setup (frame read, "
+                         "conditioning, PSD, CUDA init, coarse-gen pool) is done "
+                         "once and each shard's triggers are written to its own "
+                         "file, so the on-disk results are identical to running "
+                         "each shard in its own process. Exactly one of "
+                         "--output / --outputs is required.")
 parser.add_argument("--instruments", nargs="+", type=str, required=True,
                     help="List of instruments to analyze.")
-parser.add_argument("--bank-file", type=str, required=True,
-                    help="Path to the hierarchical Ratio-Filter bank file "
+parser.add_argument("--bank-file", type=str,
+                    help="Path to one hierarchical Ratio-Filter bank file "
                          "(built by pycbc_fir_bank): a fine bank at the root "
-                         "plus coarse references and FIR taps under fir_data.")
+                         "plus coarse references and FIR taps under fir_data. "
+                         "Single-shard mode; use --bank-files for multi-shard. "
+                         "Exactly one of --bank-file / --bank-files is required.")
+parser.add_argument("--bank-files", nargs="+", type=str,
+                    help="Multiple ratio-bank shard files covering ONE segment "
+                         "(read-once mode): the conditioned data + PSD depend "
+                         "only on the (segment, detector), not the bank, so they "
+                         "are computed once and the shards are filtered in turn "
+                         "against them, one --outputs file per shard. Exactly "
+                         "one of --bank-file / --bank-files is required.")
 parser.add_argument("--low-frequency-cutoff", type=float, required=True,
                     help="The low frequency cutoff to use for filtering (Hz).")
 waveform.bank.add_approximant_arg(parser)
@@ -228,6 +247,22 @@ inject.insert_injfilterrejector_option_group_multi_ifo(parser)
 args = parser.parse_args()
 init_logging(args.verbose)
 
+# Single- vs multi-shard. --bank-file/--output take one shard; --bank-files/
+# --outputs take many shards of ONE segment (the read-once path: condition the
+# segment data once, then loop the shards in this one process). Normalise both
+# to parallel lists so the rest of the driver is shard-count agnostic.
+if (args.bank_file is None) == (args.bank_files is None):
+    parser.error("exactly one of --bank-file or --bank-files is required")
+if (args.output is None) == (args.outputs is None):
+    parser.error("exactly one of --output or --outputs is required")
+bank_files = list(args.bank_files) if args.bank_files is not None \
+    else [args.bank_file]
+outputs = list(args.outputs) if args.outputs is not None else [args.output]
+if len(bank_files) != len(outputs):
+    parser.error(
+        f"--bank-files ({len(bank_files)}) and --outputs ({len(outputs)}) must "
+        "have the same number of entries: one output per shard, same order.")
+
 nifo = len(args.instruments)
 num_slides = 1
 if args.do_shortslides:
@@ -289,9 +324,13 @@ if args.fir_coarse_workers and args.fir_coarse_workers > 0:
     _n_cw = int(args.fir_coarse_workers)
     logging.info("Starting %d coarse-template generation worker(s) "
                  "(fork, pre-CUDA)", _n_cw)
+    # One pool serves every shard (it must be forked before CUDA init, so it
+    # cannot be recreated per shard). Open the first shard's bank here; the
+    # workers re-open in place when coarse_gen_one is later passed another
+    # shard's bank file (see pycbc.filter.matched_ratio.coarse_gen_one).
     coarse_pool = _mp.get_context('fork').Pool(
         _n_cw, initializer=coarse_gen_init,
-        initargs=(args.bank_file, _flen0, _delta_f0, 'complex64',
+        initargs=(bank_files[0], _flen0, _delta_f0, 'complex64',
                   args.low_frequency_cutoff, args.order, args.approximant))
 
 ctx = scheme.from_cli(args)
@@ -373,7 +412,9 @@ with ctx:
     # (matched_filter_core(..., psd=psd)), so segments are left as raw FD data
     # with an associated .psd.
 
-    logging.info("Setting up event manager")
+    # Output column/type templates for EventManagerCoherent (shard-independent;
+    # the manager itself, the bank and the engines are created per shard in the
+    # filtering loop below).
     ifo_out_types = {
         'time_index': int, 'ifo': int, 'snr': complex64,
         'chisq': float32, 'chisq_dof': int,
@@ -390,58 +431,15 @@ with ctx:
     }
     network_out_vals = {k: None for k in network_out_types}
     network_names = list(network_out_vals.keys())
-    event_mgr = EventManagerCoherent(
-        args, args.instruments, ifo_names,
-        [ifo_out_types[n] for n in ifo_names],
-        network_names, [network_out_types[n] for n in network_names],
-        segments=segments, time_slides=time_slides,
-        gating_info={det: strain_dict[det].gating_info for det in strain_dict},
-    )
-
-    logging.info("Reading hierarchical Ratio-Filter bank")
-    bank = RatioFilterBank(
-        args.bank_file, flen, delta_f, complex64,
-        low_frequency_cutoff=flow, phase_order=args.order,
-        approximant=args.approximant,
-    )
-    for ifo in args.instruments:
-        bank.template_thinning(inj_filter_rejector[ifo])
-
-    n_coarse = len(bank.coarse_indices)
-    logging.info("Coarse references to process: %d", n_coarse)
-
-    logging.info("Setting up the Ratio-Filter engine per detector")
-    engines = {
-        ifo: RatioMatchedFilterControl(
-            snr_threshold=args.sngl_snr_threshold,
-            delta_f=delta_f,
-            high_frequency_cutoff=args.high_frequency_cutoff,
-            fir_fft_length=args.fir_length,
-            batch_size=args.batch_size,
-            tap_sample_rate=bank.sample_rate,
-            engine_sample_rate=sample_rate,
-            fft_workers=args.fft_workers,
-        )
-        for ifo in args.instruments
-    }
 
     logging.info("Calculating antenna pattern functions at every sky position")
     antenna_pattern = sky_positions.calculate_antenna_patterns()
 
     n_seg = len(segments[args.instruments[0]])
-    time_setup = time.time() - time_init
 
-    logging.info("Starting the filtering...")
     # Debug only (perf/correctness A-B), env-gated: stop after this many coarse
     # groups so a bounded real-data comparison runs in minutes. 0/unset = full.
     _max_coarse = int(os.environ.get("MIFIR_MAX_COARSE", "0"))
-    # Lightweight wall-clock profile of the major stages (one INFO line at the
-    # end): CPU coarse-template generation, per-(segment, detector) reference
-    # SNR setup, the batched fine-template SNR reconstruction, the per-template
-    # threshold, the coherent stage, and clustering.
-    _prof = {'coarse_gen': 0.0, 'ref_setup': 0.0, 'batch_snr': 0.0,
-             'threshold': 0.0, 'thr_call': 0.0, 'thr_decode': 0.0,
-             'coherent': 0.0, 'cluster': 0.0}
     # The batched GPU SNR ops are queued asynchronously, so by default the
     # batch_snr timer captures only host queue time and the cost of executing
     # those kernels lands on the next synchronising stage (the per-template
@@ -505,6 +503,10 @@ with ctx:
     else:
         TILE = 1
         out_pool = None
+
+    time_setup = time.time() - time_init
+    logging.info("One-time segment setup complete in %.0f s; filtering "
+                 "%d shard(s) in this process", time_setup, len(bank_files))
 
     def process_template(global_id, snr_rescale, sig_rescale, ref_cache,
                          get_series, get_triggers):
@@ -788,201 +790,306 @@ with ctx:
             _prof['cluster'] += time.time() - _t0
         event_mgr.finalize_template_events()
 
-    # --- Parallel coarse-template generation (Phase 2) -------------------
-    # The CPU coarse generation is offloaded to a worker Pool (``coarse_pool``,
-    # created BEFORE the CUDA context so its forked workers are CUDA-free; see
-    # near scheme.from_cli) and prefetched ahead of the main loop, overlapping
-    # with GPU filtering instead of stalling it serially. Workers produce
-    # bit-identical templates; results do not move.
-    coarse_list = [int(c) for c in bank.coarse_indices]
-    if _max_coarse:
-        coarse_list = coarse_list[:_max_coarse]
-        logging.warning("MIFIR_MAX_COARSE=%d: processing only the first %d "
-                        "coarse groups (debug/benchmark mode).",
-                        _max_coarse, len(coarse_list))
-    coarse_futs = {}
-    _coarse_next = 0
-    if coarse_pool is not None and coarse_list:
-        logging.info("Prefetching coarse templates from %d worker(s)",
-                     coarse_pool._processes)
-        _coarse_lookahead = 2 * coarse_pool._processes
+    # === Per-shard filtering loop ========================================
+    # The conditioned data + PSD set up above are shard-independent (they depend
+    # only on the (segment, detector), not the bank), so they are reused as-is;
+    # only the bank load, the coarse->fine filtering and the trigger write are
+    # per shard. Each shard gets a fresh EventManagerCoherent and writes its own
+    # output file, so the on-disk result is byte/trigger-identical to running
+    # that shard in its own process.
+    logging.info("Starting the filtering (%d shard(s))", len(bank_files))
+    n_shards = len(bank_files)
+    # Engines are built on the first shard and reused across the rest (rebuilt
+    # only if a shard's tap sample rate changes); see the engine setup below.
+    engines = None
+    engine_tap_sr = None
+    for shard_idx, (bank_file, output) in enumerate(zip(bank_files, outputs)):
+        # Idempotent resume: never recompute a shard whose output already
+        # exists, so a re-run after a timeout/partial run picks up where it left
+        # off. (This skip used to live in jobs/submit_pygrb.sh, which invoked
+        # this program once per shard; it now invokes it once per segment.)
+        if os.path.exists(output):
+            logging.info("Shard %d/%d already done, skipping: %s",
+                         shard_idx + 1, n_shards, output)
+            continue
+        logging.info("=== Shard %d/%d: bank %s -> %s ===",
+                     shard_idx + 1, n_shards, bank_file, output)
+        shard_t0 = time.time()
 
-        def _coarse_submit():
-            global _coarse_next
-            if _coarse_next < len(coarse_list):
-                coarse_futs[_coarse_next] = coarse_pool.apply_async(
-                    coarse_gen_one, (coarse_list[_coarse_next],))
-                _coarse_next += 1
-        for _ in range(min(_coarse_lookahead, len(coarse_list))):
-            _coarse_submit()
+        # Fresh event manager per shard (writes its own output file).
+        logging.info("Setting up event manager")
+        event_mgr = EventManagerCoherent(
+            args, args.instruments, ifo_names,
+            [ifo_out_types[n] for n in ifo_names],
+            network_names, [network_out_types[n] for n in network_names],
+            segments=segments, time_slides=time_slides,
+            gating_info={det: strain_dict[det].gating_info
+                         for det in strain_dict},
+        )
 
-    # Loop over coarse references; reconstruct fine-template SNR from each.
-    for c_num, coarse_idx in enumerate(coarse_list):
-        _t0 = time.time()
-        if coarse_pool is not None:
-            fd, attrs = coarse_futs.pop(c_num).get()
-            _coarse_submit()   # keep the prefetch window full
-            ref_template = coarse_reconstruct(
-                fd, attrs, bank.coarse_bank.table[coarse_idx], delta_f)
-        else:
-            ref_template = bank.get_coarse_template(coarse_idx)
-        _prof['coarse_gen'] += time.time() - _t0
-        taps, counts, fine_indices = bank.get_firs(coarse_idx)
-        # FIR taps are detector-independent -> prepare the FD filters once for
-        # the whole coarse group.
-        filters_f, _ = engines[args.instruments[0]].prepare_filters(taps, counts)
-        n_fine = len(fine_indices)
-        # One overlap-save tap count for the whole coarse group (the group max):
-        # valid, result-invariant, and lets every fine template share the same
-        # block-FFT grid -> the (fine-template-independent) reference block FFTs
-        # are computed once per (segment, detector) and reused (essential for
-        # the batched GPU path; also speeds the CPU block-FFT cache).
-        n_taps_group = int(counts.max())
-        # Per-template fine-normalisation factors, vectorised over the group.
-        snr_rescales = np.asarray(bank.snr_rescale(
-            fine_indices, method=args.template_normalization_method),
-            dtype=np.float64)
-        sig_rescales = np.asarray(bank.sigma_rescale(
-            fine_indices, method=args.template_normalization_method),
-            dtype=np.float64)
-        logging.info("Coarse %d/%d (idx %d): %d fine templates",
-                     c_num + 1, n_coarse, coarse_idx, n_fine)
+        logging.info("Reading hierarchical Ratio-Filter bank")
+        bank = RatioFilterBank(
+            bank_file, flen, delta_f, complex64,
+            low_frequency_cutoff=flow, phase_order=args.order,
+            approximant=args.approximant,
+        )
+        for ifo in args.instruments:
+            bank.template_thinning(inj_filter_rejector[ifo])
+        n_coarse = len(bank.coarse_indices)
+        logging.info("Coarse references to process: %d", n_coarse)
 
-        # Reference SNR once per (segment, detector) (kept on the device under
-        # CUDA), plus a per-(segment, detector) block-FFT cache reused across all
-        # fine templates in this coarse group, and the reference sigmasq.
-        _t0 = time.time()
-        ref_cache = {}
-        for s_num in range(n_seg):
-            for ifo in args.instruments:
-                stilde_seg = segments[ifo][s_num]
-                h_norm = engines[ifo].compute_reference_snr(
-                    stilde_seg, stilde_seg.psd, ref_template
+        # Build the per-detector engines once and reuse them across shards: the
+        # engine config depends only on (delta_f, sample rate, fir_length,
+        # batch_size, tap rate), not on which bank, and every engine buffer
+        # (the CPU batch scratch, the device _gpu_scratch, the per-call ref_snr
+        # and block-FFT cache) is overwritten before it is read -- so reuse is
+        # bit-identical to a fresh engine per shard, while keeping a single
+        # device scratch (no per-shard cudaMalloc/cudaFree churn against the
+        # once-computed tile budget). Rebuild only if a shard's tap sample rate
+        # actually differs (it does not for a segment's shards).
+        if engines is None or bank.sample_rate != engine_tap_sr:
+            logging.info("Setting up the Ratio-Filter engine per detector")
+            engines = {
+                ifo: RatioMatchedFilterControl(
+                    snr_threshold=args.sngl_snr_threshold,
+                    delta_f=delta_f,
+                    high_frequency_cutoff=args.high_frequency_cutoff,
+                    fir_fft_length=args.fir_length,
+                    batch_size=args.batch_size,
+                    tap_sample_rate=bank.sample_rate,
+                    engine_sample_rate=sample_rate,
+                    fft_workers=args.fft_workers,
                 )
-                ref_cache[(s_num, ifo)] = (engines[ifo].ref_snr, {}, h_norm)
-        _prof['ref_setup'] += time.time() - _t0
+                for ifo in args.instruments
+            }
+            engine_tap_sr = bank.sample_rate
 
-        # Upload this coarse group's FD filters to the device once (CUDA).
-        if on_cuda:
-            filters_dev = Array(np.ascontiguousarray(
-                filters_f.reshape(-1), dtype=np.complex64))
-            N_FFT = engines[args.instruments[0]].fir_fft_len
+        # Per-shard wall-clock profile of the major stages (one INFO line per
+        # shard): CPU coarse-template generation, per-(segment, detector)
+        # reference SNR setup, the batched fine-template SNR reconstruction, the
+        # per-template threshold, the coherent stage, and clustering.
+        _prof = {'coarse_gen': 0.0, 'ref_setup': 0.0, 'batch_snr': 0.0,
+                 'threshold': 0.0, 'thr_call': 0.0, 'thr_decode': 0.0,
+                 'coherent': 0.0, 'cluster': 0.0}
 
-        # Tile over fine templates: batched SNR pre-pass (CUDA), then the
-        # per-template coherent processing (identical semantics either path).
-        for a in range(0, n_fine, TILE):
-            b = min(a + TILE, n_fine)
-            k_tile = b - a
+        # --- Parallel coarse-template generation (Phase 2) ---------------
+        # The CPU coarse generation is offloaded to a worker Pool
+        # (``coarse_pool``, created BEFORE the CUDA context so its forked
+        # workers are CUDA-free; see near scheme.from_cli) and prefetched ahead
+        # of the main loop, overlapping with GPU filtering instead of stalling
+        # it serially. One pool serves every shard: each task carries this
+        # shard's ``bank_file`` and the worker re-opens the bank in place when
+        # it changes. Workers produce bit-identical templates; results do not
+        # move.
+        coarse_list = [int(c) for c in bank.coarse_indices]
+        if _max_coarse:
+            coarse_list = coarse_list[:_max_coarse]
+            logging.warning("MIFIR_MAX_COARSE=%d: processing only the first %d "
+                            "coarse groups (debug/benchmark mode).",
+                            _max_coarse, len(coarse_list))
+        coarse_futs = {}
+        coarse_next = [0]
+        if coarse_pool is not None and coarse_list:
+            logging.info("Prefetching coarse templates from %d worker(s)",
+                         coarse_pool._processes)
+            _coarse_lookahead = 2 * coarse_pool._processes
 
-            tile_series = {}
-            tile_trig = {}
+            def _coarse_submit():
+                if coarse_next[0] < len(coarse_list):
+                    coarse_futs[coarse_next[0]] = coarse_pool.apply_async(
+                        coarse_gen_one,
+                        (coarse_list[coarse_next[0]], bank_file))
+                    coarse_next[0] += 1
+            for _ in range(min(_coarse_lookahead, len(coarse_list))):
+                _coarse_submit()
+
+        # Loop over coarse references; reconstruct fine-template SNR from each.
+        for c_num, coarse_idx in enumerate(coarse_list):
+            _t0 = time.time()
+            if coarse_pool is not None:
+                fd, attrs = coarse_futs.pop(c_num).get()
+                _coarse_submit()   # keep the prefetch window full
+                ref_template = coarse_reconstruct(
+                    fd, attrs, bank.coarse_bank.table[coarse_idx], delta_f)
+            else:
+                ref_template = bank.get_coarse_template(coarse_idx)
+            _prof['coarse_gen'] += time.time() - _t0
+            taps, counts, fine_indices = bank.get_firs(coarse_idx)
+            # FIR taps are detector-independent -> prepare the FD filters once
+            # for the whole coarse group.
+            filters_f, _ = engines[args.instruments[0]].prepare_filters(
+                taps, counts)
+            n_fine = len(fine_indices)
+            # One overlap-save tap count for the whole coarse group (the group
+            # max): valid, result-invariant, and lets every fine template share
+            # the same block-FFT grid -> the (fine-template-independent)
+            # reference block FFTs are computed once per (segment, detector) and
+            # reused (essential for the batched GPU path; also speeds the CPU
+            # block-FFT cache).
+            n_taps_group = int(counts.max())
+            # Per-template fine-normalisation factors, vectorised over the group.
+            snr_rescales = np.asarray(bank.snr_rescale(
+                fine_indices, method=args.template_normalization_method),
+                dtype=np.float64)
+            sig_rescales = np.asarray(bank.sigma_rescale(
+                fine_indices, method=args.template_normalization_method),
+                dtype=np.float64)
+            logging.info("Coarse %d/%d (idx %d): %d fine templates",
+                         c_num + 1, n_coarse, coarse_idx, n_fine)
+
+            # Reference SNR once per (segment, detector) (kept on the device
+            # under CUDA), plus a per-(segment, detector) block-FFT cache reused
+            # across all fine templates in this coarse group, and the reference
+            # sigmasq.
+            _t0 = time.time()
+            ref_cache = {}
+            for s_num in range(n_seg):
+                for ifo in args.instruments:
+                    stilde_seg = segments[ifo][s_num]
+                    h_norm = engines[ifo].compute_reference_snr(
+                        stilde_seg, stilde_seg.psd, ref_template
+                    )
+                    ref_cache[(s_num, ifo)] = (engines[ifo].ref_snr, {}, h_norm)
+            _prof['ref_setup'] += time.time() - _t0
+
+            # Upload this coarse group's FD filters to the device once (CUDA).
             if on_cuda:
-                _t0 = time.time()
-                filt_slice = filters_dev[a * N_FFT:b * N_FFT]
-                rescales_dev = Array(snr_rescales[a:b].astype(np.float32))
-                for s_num in range(n_seg):
-                    for ifo in args.instruments:
-                        ref_arr, bcache, _ = ref_cache[(s_num, ifo)]
-                        rows = engines[ifo].fine_snr_timeseries_batch(
-                            filt_slice, k_tile, n_taps_group,
-                            segments[ifo][s_num].analyze, ref_arr, bcache,
-                            rescales_dev, out_pool[(s_num, ifo)])
-                        for ki in range(k_tile):
-                            tile_series[(ki, s_num, ifo)] = rows[ki]
-                if _profile_sync:
-                    scheme.mgr.state.context.synchronize()
-                _prof['batch_snr'] += time.time() - _t0
+                filters_dev = Array(np.ascontiguousarray(
+                    filters_f.reshape(-1), dtype=np.complex64))
+                N_FFT = engines[args.instruments[0]].fir_fft_len
 
-                # Batched threshold: ONE on-device threshold over all k_tile
-                # contiguous SNR rows per (segment, detector), instead of one
-                # threshold_only (each a device synchronise + host readback) per
-                # fine template -- the dominant per-template cost once the SNR
-                # reconstruction is batched. The flat crossing locations decode
-                # to (row=template, col=time): they come back sorted by flat
-                # index = row-major, so np.searchsorted splits them per template
-                # with within-row time order preserved (matching the per-template
-                # path's index-ordered output).
-                _t0 = time.time()
-                rowbins = np.arange(k_tile + 1)
-                for s_num in range(n_seg):
-                    Ls = (segments[args.instruments[0]][s_num].analyze.stop
-                          - segments[args.instruments[0]][s_num].analyze.start)
-                    for ifo in args.instruments:
-                        _tt = time.time()
-                        locs, vals = threshold_only(
-                            out_pool[(s_num, ifo)][0:k_tile * Ls],
-                            args.sngl_snr_threshold)
-                        _prof['thr_call'] += time.time() - _tt
-                        _td = time.time()
-                        if len(locs):
-                            rows_of = locs // Ls
-                            cols = (locs % Ls).astype(np.int32)
-                            bnd = np.searchsorted(rows_of, rowbins)
-                        else:
-                            cols = np.array([], dtype=np.int32)
-                            bnd = np.zeros(k_tile + 1, dtype=np.intp)
-                        for ki in range(k_tile):
-                            s0, s1 = bnd[ki], bnd[ki + 1]
-                            tile_trig[(ki, s_num, ifo)] = (cols[s0:s1],
-                                                           vals[s0:s1])
-                        _prof['thr_decode'] += time.time() - _td
-                _prof['threshold'] += time.time() - _t0
+            # Tile over fine templates: batched SNR pre-pass (CUDA), then the
+            # per-template coherent processing (identical semantics either path).
+            for a in range(0, n_fine, TILE):
+                b = min(a + TILE, n_fine)
+                k_tile = b - a
 
-            for ki in range(k_tile):
-                j = a + ki
-                global_id = int(fine_indices[j])
-                snr_rescale = float(snr_rescales[j])
-                sig_rescale = float(sig_rescales[j])
+                tile_series = {}
+                tile_trig = {}
                 if on_cuda:
-                    def get_series(s_num, ifo, _ki=ki):
-                        return tile_series[(_ki, s_num, ifo)]
+                    _t0 = time.time()
+                    filt_slice = filters_dev[a * N_FFT:b * N_FFT]
+                    rescales_dev = Array(snr_rescales[a:b].astype(np.float32))
+                    for s_num in range(n_seg):
+                        for ifo in args.instruments:
+                            ref_arr, bcache, _ = ref_cache[(s_num, ifo)]
+                            rows = engines[ifo].fine_snr_timeseries_batch(
+                                filt_slice, k_tile, n_taps_group,
+                                segments[ifo][s_num].analyze, ref_arr, bcache,
+                                rescales_dev, out_pool[(s_num, ifo)])
+                            for ki in range(k_tile):
+                                tile_series[(ki, s_num, ifo)] = rows[ki]
+                    if _profile_sync:
+                        scheme.mgr.state.context.synchronize()
+                    _prof['batch_snr'] += time.time() - _t0
 
-                    def get_triggers(s_num, ifo, snr_full, _ki=ki):
-                        return tile_trig[(_ki, s_num, ifo)]
-                else:
-                    def get_series(s_num, ifo, _j=j, _rescale=snr_rescale):
-                        ref_arr, bcache, _ = ref_cache[(s_num, ifo)]
-                        series = engines[ifo].fine_snr_timeseries(
-                            filters_f[_j], n_taps_group,
-                            segments[ifo][s_num].analyze,
-                            ref_snr=ref_arr, block_cache=bcache,
-                            return_device=False)
-                        return (series[segments[ifo][s_num].analyze]
-                                / _rescale)
+                    # Batched threshold: ONE on-device threshold over all k_tile
+                    # contiguous SNR rows per (segment, detector), instead of one
+                    # threshold_only (each a device synchronise + host readback)
+                    # per fine template -- the dominant per-template cost once
+                    # the SNR reconstruction is batched. The flat crossing
+                    # locations decode to (row=template, col=time): they come
+                    # back sorted by flat index = row-major, so np.searchsorted
+                    # splits them per template with within-row time order
+                    # preserved (matching the per-template path's index-ordered
+                    # output).
+                    _t0 = time.time()
+                    rowbins = np.arange(k_tile + 1)
+                    for s_num in range(n_seg):
+                        Ls = (segments[args.instruments[0]][s_num].analyze.stop
+                              - segments[args.instruments[0]][s_num].analyze.start)
+                        for ifo in args.instruments:
+                            _tt = time.time()
+                            locs, vals = threshold_only(
+                                out_pool[(s_num, ifo)][0:k_tile * Ls],
+                                args.sngl_snr_threshold)
+                            _prof['thr_call'] += time.time() - _tt
+                            _td = time.time()
+                            if len(locs):
+                                rows_of = locs // Ls
+                                cols = (locs % Ls).astype(np.int32)
+                                bnd = np.searchsorted(rows_of, rowbins)
+                            else:
+                                cols = np.array([], dtype=np.int32)
+                                bnd = np.zeros(k_tile + 1, dtype=np.intp)
+                            for ki in range(k_tile):
+                                s0, s1 = bnd[ki], bnd[ki + 1]
+                                tile_trig[(ki, s_num, ifo)] = (cols[s0:s1],
+                                                               vals[s0:s1])
+                            _prof['thr_decode'] += time.time() - _td
+                    _prof['threshold'] += time.time() - _t0
 
-                    def get_triggers(s_num, ifo, snr_full):
-                        ind = np.flatnonzero(
-                            np.abs(snr_full) > args.sngl_snr_threshold
-                        ).astype(np.int32)
-                        return ind, snr_full[ind]
-                process_template(global_id, snr_rescale, sig_rescale,
-                                  ref_cache, get_series, get_triggers)
+                for ki in range(k_tile):
+                    j = a + ki
+                    global_id = int(fine_indices[j])
+                    snr_rescale = float(snr_rescales[j])
+                    sig_rescale = float(sig_rescales[j])
+                    if on_cuda:
+                        def get_series(s_num, ifo, _ki=ki):
+                            return tile_series[(_ki, s_num, ifo)]
+
+                        def get_triggers(s_num, ifo, snr_full, _ki=ki):
+                            return tile_trig[(_ki, s_num, ifo)]
+                    else:
+                        def get_series(s_num, ifo, _j=j, _rescale=snr_rescale):
+                            ref_arr, bcache, _ = ref_cache[(s_num, ifo)]
+                            series = engines[ifo].fine_snr_timeseries(
+                                filters_f[_j], n_taps_group,
+                                segments[ifo][s_num].analyze,
+                                ref_snr=ref_arr, block_cache=bcache,
+                                return_device=False)
+                            return (series[segments[ifo][s_num].analyze]
+                                    / _rescale)
+
+                        def get_triggers(s_num, ifo, snr_full):
+                            ind = np.flatnonzero(
+                                np.abs(snr_full) > args.sngl_snr_threshold
+                            ).astype(np.int32)
+                            return ind, snr_full[ind]
+                    process_template(global_id, snr_rescale, sig_rescale,
+                                      ref_cache, get_series, get_triggers)
+
+        logging.info("Filtering completed (shard %d/%d)",
+                     shard_idx + 1, n_shards)
+        # thr_call/thr_decode are sub-components of threshold -> exclude from the
+        # total so the percentages sum to ~100%.
+        _subkeys = ('thr_call', 'thr_decode')
+        _tot = sum(v for k, v in _prof.items() if k not in _subkeys) or 1.0
+        logging.info("PROFILE wall (s): " + ", ".join(
+            "%s=%.1f(%.0f%%)" % (k, v, 100 * v / _tot)
+            for k, v in _prof.items()))
+        if on_cuda:
+            try:
+                from pycbc.events import threshold_cuda as _tc
+                if _tc.threshold_only_prof.get('calls'):
+                    logging.info("threshold_only internals (s): " + ", ".join(
+                        "%s=%s" % (k, v)
+                        for k, v in _tc.threshold_only_prof.items()))
+            except Exception:
+                pass
+
+        # Write this shard's triggers. Write to a temp file first, then rename
+        # into place, so a timeout mid-write never leaves a partial file that
+        # the idempotent skip-on-exists above would later treat as complete.
+        event_mgr.save_performance(
+            num_cpu_cores, len(segments[args.instruments[0]]),
+            len(bank.table), time.time() - shard_t0, time_setup
+        )
+        # Keep the original extension so write_events still recognises the
+        # HDF format (it dispatches on the .hdf/.h5 suffix).
+        _root, _ext = os.path.splitext(output)
+        tmp_output = _root + ".inprogress" + _ext
+        if os.path.exists(tmp_output):
+            os.remove(tmp_output)
+        logging.info("Writing output: %s", output)
+        event_mgr.write_events(tmp_output)
+        os.replace(tmp_output, output)
+        logging.info("Shard %d/%d finished in %.0f s",
+                     shard_idx + 1, n_shards, time.time() - shard_t0)
+
     if coarse_pool is not None:
         coarse_pool.terminate()
         coarse_pool.join()
-    logging.info("Filtering completed")
-    # thr_call/thr_decode are sub-components of threshold -> exclude from the
-    # total so the percentages sum to ~100%.
-    _subkeys = ('thr_call', 'thr_decode')
-    _tot = sum(v for k, v in _prof.items() if k not in _subkeys) or 1.0
-    logging.info("PROFILE wall (s): " + ", ".join(
-        "%s=%.1f(%.0f%%)" % (k, v, 100 * v / _tot) for k, v in _prof.items()))
-    if on_cuda:
-        try:
-            from pycbc.events import threshold_cuda as _tc
-            if _tc.threshold_only_prof.get('calls'):
-                logging.info("threshold_only internals (s): " + ", ".join(
-                    "%s=%s" % (k, v) for k, v in _tc.threshold_only_prof.items()))
-        except Exception:
-            pass
 
-time_stop = time.time()
-run_time = time_stop - time_init
-event_mgr.save_performance(
-    num_cpu_cores, len(segments[args.instruments[0]]),
-    len(bank.table), run_time, time_setup
-)
-logging.info("Writing output")
-event_mgr.write_events(args.output)
-logging.info("Finished")
-logging.info("Time to complete analysis: %.0f s", time.time() - time_init)
+logging.info("All shards finished")
+logging.info("Total time to complete analysis: %.0f s", time.time() - time_init)

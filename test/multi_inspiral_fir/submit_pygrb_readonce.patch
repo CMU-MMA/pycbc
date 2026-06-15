@@ -1,0 +1,146 @@
+--- a/jobs/submit_pygrb.sh
++++ b/jobs/submit_pygrb.sh
+@@ -251,7 +251,16 @@
+             f.write(line)
+ "
+ 
+-    # One FIR run per ratio-bank shard. Notes vs the old brute invocation:
++    # One FIR run per SEGMENT (read-once): every ratio-bank shard is passed in a
++    # single pycbc_multi_inspiral_fir invocation, with a parallel list of
++    # per-shard output files. The shard-independent setup -- frame read, strain
++    # conditioning/FFT, PSD estimation, CUDA init and the coarse-gen worker pool
++    # -- is done ONCE per segment instead of once per shard (it used to run 38x
++    # per segment with the GPU idle, ~60% of the per-segment wall), then the
++    # shards are filtered in turn against the already-conditioned data. Each
++    # shard still gets its own EventManagerCoherent and its own output file, so
++    # the per-shard trigger sets are identical to the old per-shard invocation.
++    # Notes vs the old brute invocation:
+     #  - approximant TaylorF2 (CPU LAL, tidal via the banks' lambda1/lambda2
+     #    columns) regenerates the COARSE references only — the fine templates
+     #    come from the de-chirp taps, which is the whole speedup. It must
+@@ -262,6 +271,12 @@
+     #    512 at generation; coarse mirrors it) -> segment-start-pad 560.
+     #  - chi-square is stubbed in the FIR driver (Phase 1), so no --chisq-bins;
+     #    reweighted SNR reduces to coherent SNR.
++    # Build parallel shard/output lists, dropping shards already on disk so a
++    # re-run after a timeout resumes without re-conditioning the segment (the
++    # driver also skips existing outputs; this just avoids the one-time setup
++    # when nothing is left to do). Output names are unchanged.
++    SHARDS_TODO=()
++    OUTS_TODO=()
+     for RATIO_BANK in "${FIR_SHARDS[@]}"; do
+         SHARD_ID="$(basename "$RATIO_BANK" .hdf | sed 's/ratio_shard_//')"
+         OUT_FILE="${OUTDIR}/triggers_${SN_NAME}_seg${SEG_IDX}_shard${SHARD_ID}.hdf"
+@@ -269,55 +284,65 @@
+             echo "--- seg ${SEG_IDX} shard ${SHARD_ID}: already done, skipping"
+             continue
+         fi
+-        echo "--- seg ${SEG_IDX} shard ${SHARD_ID} ($(basename "$RATIO_BANK")) ---"
++        SHARDS_TODO+=( "$RATIO_BANK" )
++        OUTS_TODO+=( "$OUT_FILE" )
++    done
+ 
+-        pycbc_multi_inspiral_fir \
+-            --instruments H1 L1 \
+-            --trigger-time ${SN_DISC_GPS} \
+-            --ra  "${RA_RAD} rad" \
+-            --dec "${DEC_RAD} rad" \
+-            --bank-file "${RATIO_BANK}" \
+-            --gps-start-time ${SEG_START} \
+-            --gps-end-time   ${SEG_END} \
+-            --channel-name H1:GWOSC-16KHZ_R1_STRAIN L1:GWOSC-16KHZ_R1_STRAIN \
+-            --frame-cache H1:${SEG_CACHE_H1} L1:${SEG_CACHE_L1} \
+-            --sample-rate 2048 \
+-            --strain-high-pass 10 \
+-            --pad-data 8 \
+-            --segment-length 4096 \
+-            --segment-start-pad 560 \
+-            --segment-end-pad 17 \
+-            --low-frequency-cutoff 20 \
+-            --autogating-threshold 100 \
+-            --autogating-cluster 0.5 \
+-            --autogating-width 0.25 \
+-            --autogating-taper 0.25 \
+-            --autogating-pad 0 \
+-            --psd-estimation median \
+-            --psd-segment-length 32 \
+-            --psd-segment-stride 8 \
+-            --psd-num-segments 29 \
+-            --sngl-snr-threshold 4.0 \
+-            --nifo-sngl-snr-threshold 2 \
+-            --cluster-method window \
+-            --cluster-window 0.1 \
+-            --approximant TaylorF2 \
+-            --order 7 \
+-            --fir-length 4096 \
+-            --batch-size 64 \
+-            --fir-coarse-workers 24 \
+-            --template-normalization-method precalculated_sigma \
+-            --processing-scheme cuda \
+-            --output "${OUT_FILE}" \
+-            --verbose
++    if [ "${#SHARDS_TODO[@]}" -eq 0 ]; then
++        echo "=== seg ${SEG_IDX}: all ${#FIR_SHARDS[@]} shards already done, skipping segment"
++        continue
++    fi
++    echo "--- seg ${SEG_IDX}: filtering ${#SHARDS_TODO[@]}/${#FIR_SHARDS[@]} shard(s) in one process ---"
+ 
+-        EC=$?
+-        echo "seg ${SEG_IDX} shard ${SHARD_ID} exited with code $EC"
+-        if [ $EC -ne 0 ]; then
+-            rm -f "$OUT_FILE"   # don't leave partial output that a re-run would skip
+-            TOTAL_EXIT=$EC
+-        fi
+-    done
++    pycbc_multi_inspiral_fir \
++        --instruments H1 L1 \
++        --trigger-time ${SN_DISC_GPS} \
++        --ra  "${RA_RAD} rad" \
++        --dec "${DEC_RAD} rad" \
++        --bank-files "${SHARDS_TODO[@]}" \
++        --gps-start-time ${SEG_START} \
++        --gps-end-time   ${SEG_END} \
++        --channel-name H1:GWOSC-16KHZ_R1_STRAIN L1:GWOSC-16KHZ_R1_STRAIN \
++        --frame-cache H1:${SEG_CACHE_H1} L1:${SEG_CACHE_L1} \
++        --sample-rate 2048 \
++        --strain-high-pass 10 \
++        --pad-data 8 \
++        --segment-length 4096 \
++        --segment-start-pad 560 \
++        --segment-end-pad 17 \
++        --low-frequency-cutoff 20 \
++        --autogating-threshold 100 \
++        --autogating-cluster 0.5 \
++        --autogating-width 0.25 \
++        --autogating-taper 0.25 \
++        --autogating-pad 0 \
++        --psd-estimation median \
++        --psd-segment-length 32 \
++        --psd-segment-stride 8 \
++        --psd-num-segments 29 \
++        --sngl-snr-threshold 4.0 \
++        --nifo-sngl-snr-threshold 2 \
++        --cluster-method window \
++        --cluster-window 0.1 \
++        --approximant TaylorF2 \
++        --order 7 \
++        --fir-length 4096 \
++        --batch-size 64 \
++        --fir-coarse-workers 24 \
++        --template-normalization-method precalculated_sigma \
++        --processing-scheme cuda \
++        --outputs "${OUTS_TODO[@]}" \
++        --verbose
++
++    EC=$?
++    echo "seg ${SEG_IDX} exited with code $EC"
++    # The driver writes each shard's output atomically (temp file + rename) and
++    # only after that shard's filtering completes, so a nonzero exit never
++    # leaves a partial trigger file -- the completed shards' outputs stay valid
++    # and a re-run resumes from the first unfinished shard (no rm -f needed).
++    if [ $EC -ne 0 ]; then
++        TOTAL_EXIT=$EC
++    fi
+ done < "$SEGMENTS_FILE"
+ 
+ echo "All segments done. Final exit code: $TOTAL_EXIT"

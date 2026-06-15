@@ -91,6 +91,23 @@ def main():
     ap.add_argument('--sky-tolerance', type=float, default=1e-6,
                     help="Max |ra|/|dec| difference (rad) for a strong matched "
                          "pair in --check-metadata mode.")
+    # --- Opt-in strict population-fidelity gates (all default None = off). The
+    # default detection gate (loudest + strong-trigger SNR/missed/extra) is
+    # unchanged; these add full-population checks for fidelity/background runs. ---
+    ap.add_argument('--max-all-ratio-deviation', type=float, default=None,
+                    help="Strict: fail if ANY matched trigger (not only strong) "
+                         "has |coherent-SNR ratio - 1| above this fraction.")
+    ap.add_argument('--max-weak-missed', type=int, default=None,
+                    help="Strict: fail if more than this many WEAK triggers "
+                         "(>= --snr-threshold and < --report-snr) are missed by "
+                         "FIR.")
+    ap.add_argument('--max-weak-extra', type=int, default=None,
+                    help="Strict: fail if more than this many WEAK triggers "
+                         "appear only in FIR.")
+    ap.add_argument('--require-match-fraction', type=float, default=None,
+                    help="Strict: fail if the fraction of brute triggers matched "
+                         "by template_hash+time (matched / n_brute) is below this "
+                         "(0..1).")
     args = ap.parse_args()
 
     try:
@@ -192,6 +209,46 @@ def main():
             print(f"FAIL: {len(sky_mismatch)} strong matched trigger(s) "
                   f"recovered a different sky point")
             ok = False
+
+    # --- Opt-in strict population-fidelity gates (default off) ---
+    weak_missed = len(missed) - len(missed_strong)
+    weak_extra = len(extra) - len(extra_strong)
+    match_fraction = len(ratios) / max(1, len(bs))
+    all_dev = float(np.abs(ratios - 1.0).max()) if len(ratios) else 0.0
+    n_brute_relevant = int((bs >= args.snr_threshold).sum())
+    any_strict = any(v is not None for v in (
+        args.max_all_ratio_deviation, args.max_weak_missed,
+        args.max_weak_extra, args.require_match_fraction))
+    if any_strict:
+        print(f"strict: match_fraction={match_fraction:.4f} "
+              f"({len(ratios)}/{len(bs)})  weak_missed={weak_missed}  "
+              f"weak_extra={weak_extra}  "
+              f"max|ratio-1|(all matched)={all_dev*100:.4g}%")
+        # Zero-matched guard: a strict run must not pass vacuously when nothing
+        # matched yet the brute file does have triggers above --snr-threshold.
+        if len(ratios) == 0 and n_brute_relevant > 0:
+            print(f"FAIL (strict): 0 matched triggers but brute has "
+                  f"{n_brute_relevant} trigger(s) >= {args.snr_threshold}")
+            ok = False
+        if args.max_all_ratio_deviation is not None and len(ratios) \
+                and all_dev > args.max_all_ratio_deviation:
+            print(f"FAIL (strict): a matched trigger off by {all_dev*100:.4g}% "
+                  f"> --max-all-ratio-deviation {args.max_all_ratio_deviation*100:.4g}%")
+            ok = False
+        if args.max_weak_missed is not None and weak_missed > args.max_weak_missed:
+            print(f"FAIL (strict): {weak_missed} weak trigger(s) missed by FIR "
+                  f"> --max-weak-missed {args.max_weak_missed}")
+            ok = False
+        if args.max_weak_extra is not None and weak_extra > args.max_weak_extra:
+            print(f"FAIL (strict): {weak_extra} weak trigger(s) only in FIR "
+                  f"> --max-weak-extra {args.max_weak_extra}")
+            ok = False
+        if args.require_match_fraction is not None \
+                and match_fraction < args.require_match_fraction:
+            print(f"FAIL (strict): match fraction {match_fraction:.4f} "
+                  f"< --require-match-fraction {args.require_match_fraction}")
+            ok = False
+
     print("\nGATE:", "PASS" if ok else "FAIL")
     sys.exit(0 if ok else 2)
 

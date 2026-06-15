@@ -119,6 +119,45 @@ class TestThreshold(unittest.TestCase):
         self.assertTrue((locs == known).all())
         self.assertTrue(numpy.allclose(vals, 5.0 + 0.0j))
 
+    def test_threshold_only_sorted_locations(self):
+        # Contract the batched FIR driver depends on: threshold_only returns the
+        # crossing locations sorted by flat index, so np.searchsorted can bucket
+        # multi-row crossings without a host sort. Assert the RAW output order
+        # (the equivalence tests above sort before comparing, so they do not
+        # enforce this).
+        with self.context:
+            locs, _ = threshold_only(self.series, self.threshold)
+        la = numpy.asarray(locs)
+        self.assertGreater(len(la), 0, "no crossings to check ordering")
+        self.assertTrue(numpy.all(la[:-1] <= la[1:]),
+                        "threshold_only locations are not sorted by flat index")
+
+    def test_threshold_only_multirow_bucketing(self):
+        # Exercise the exact path the batched driver uses: K rows of length L are
+        # flattened to one length-K*L array, thresholded once, then the sorted
+        # flat locations are bucketed back to (row, col) with np.searchsorted.
+        L = 8
+        K = 3
+        flat = numpy.zeros(K * L, dtype=numpy.complex64)
+        hits = numpy.array([1, 7, 8, 13, 20], dtype=numpy.int64)
+        flat[hits] = 5.0  # magnitude 5 > threshold 2
+        series = Array(flat, dtype=complex64)
+        with self.context:
+            locs, _ = threshold_only(series, 2.0)
+        la = numpy.asarray(locs).astype(numpy.int64)
+        # Sorted-ness is what makes the searchsorted bucketing valid.
+        self.assertTrue(numpy.all(la[:-1] <= la[1:]),
+                        "locations must be sorted for searchsorted bucketing")
+        self.assertEqual(sorted(la.tolist()), hits.tolist())
+        # Bucket by row exactly as the driver does (row = loc // L, col = loc % L).
+        row_starts = numpy.searchsorted(la, numpy.arange(K) * L, side='left')
+        row_ends = numpy.searchsorted(la, (numpy.arange(K) + 1) * L, side='left')
+        expected = {0: [1, 7], 1: [0, 5], 2: [4]}
+        for r in range(K):
+            cols = (la[row_starts[r]:row_ends[r]] - r * L).tolist()
+            self.assertEqual(cols, expected[r],
+                             f"row {r} columns {cols} != {expected[r]}")
+
     def test_threshold_only_overflow(self):
         # More than the historical buffer capacity (4096*256 = 1048576) of
         # above-threshold samples. The implementation must resize (or raise),

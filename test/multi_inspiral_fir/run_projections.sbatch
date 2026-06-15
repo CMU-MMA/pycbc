@@ -29,6 +29,8 @@ HERE=${REPO}/test/multi_inspiral_fir
 BASE=/hildafs/projects/phy220048p/xhall/scratch/mifir
 D=${MIFIR_PROJ_DIR:-${BASE}/projections}
 mkdir -p "$D"
+source "${HERE}/_harness_lib.sh"
+assert_correctness_env
 
 EVENT=1187008882
 SR=2048
@@ -47,9 +49,10 @@ echo "================ node: $(hostname)  date: $(date) ================"
 [ -f "${BASE}/fine_bank.hdf" ] || { echo "ERROR: build ${BASE}/fine_bank.hdf first"; exit 1; }
 
 echo ">> [$(date +%T)] Creating injection"
-python3 ${REPO}/bin/pycbc_create_injections \
+run_required python3 ${REPO}/bin/pycbc_create_injections \
     --config-files ${HERE}/injection.ini --ninjections 1 --seed 1234 \
     --output-file ${D}/injection.hdf --force
+require_file "${D}/injection.hdf"
 
 COMMON_TAIL="--trigger-time ${EVENT} --ra ${RA} --dec ${DEC} \
   --gps-start-time ${GPS_START} --gps-end-time ${GPS_END} \
@@ -65,7 +68,15 @@ COMMON_TAIL="--trigger-time ${EVENT} --ra ${RA} --dec ${DEC} \
 FIR_ARGS="--bank-file ${BASE}/ratio_bank.hdf --fir-length 4096 --batch-size 64 \
   --template-normalization-method precalculated_sigma"
 
-rc=0
+new_run_stamp "$D" \
+  "${D}/brute_left.hdf" "${D}/fir_left.hdf" \
+  "${D}/brute_right.hdf" "${D}/fir_right.hdf" \
+  "${D}/brute_left_plus_right.hdf" "${D}/fir_left_plus_right.hdf"
+if [ "$rc" -ne 0 ]; then
+  echo ">> setup failed (rc=$rc) -- skipping searches and comparison"
+  echo "================ done: $(date)  (exit ${rc}) ================"
+  exit ${rc}
+fi
 
 for PROJ in left right left+right; do
   TAG=${PROJ//+/_plus_}
@@ -85,6 +96,8 @@ for PROJ in left right left+right; do
       || { echo "ERROR: FIR run failed for ${PROJ}"; rc=1; continue; }
 
   echo ">> [$(date +%T)] Comparing FIR vs brute (${PROJ})"
+  require_new_output "${D}/brute_${TAG}.hdf"
+  require_new_output "${D}/fir_${TAG}.hdf"
   python3 ${HERE}/compare_triggers.py \
       --brute ${D}/brute_${TAG}.hdf --fir ${D}/fir_${TAG}.hdf \
       --tolerance 0.02 --report-snr 15 \

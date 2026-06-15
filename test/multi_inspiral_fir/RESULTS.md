@@ -244,6 +244,43 @@ Also in round 3:
   `run_slides_skygrid.sbatch` reports it un-gated, `run_slides_skygrid_wide.sbatch`
   gates it.
 
+## Test-harness hardening (false-green audit)
+
+A separate audit of the Slurm/unit harness (not the search math or the coherent
+statistic) closed several paths where a job could report success despite a
+failed step. Changes are confined to `test/` plus `compare_triggers.py`:
+
+- **`test/multi_inspiral_fir/_harness_lib.sh`** -- shared, sourced guard library
+  (`rc` / `mark_fail` / `run_required` / `require_file` / `new_run_stamp` /
+  `require_new_output` / `assert_correctness_env` / `assert_log_*`). Every
+  targeted `.sbatch` sources it: setup steps (injection, sky grid, bank build)
+  are guarded, the verdict `rc` is initialized before any setup, fixed-name
+  outputs are deleted up front and re-checked as fresh-this-run before each
+  comparison (no stale-HDF5 compares), dependent searches are skipped when setup
+  fails, and the job ends on `exit $rc` (closes the old `COMPLETED 0:0` on a
+  failed gate, e.g. `run_gpu_tests.sbatch`'s success-`echo` tail).
+- **Debug-knob refusal**: correctness gates call `assert_correctness_env`, which
+  exits 2 if `MIFIR_FORCE_HOST` or `MIFIR_MAX_COARSE` is set; the CUDA gates run
+  FIR with `--verbose`, tee the log (`${PIPESTATUS[0]}` preserves the real exit),
+  and assert it contains `FIR batch tile` and lacks `MIFIR_FORCE_HOST set` /
+  `MIFIR_MAX_COARSE=` (the batched GPU path ran, at full coverage).
+- **`MIFIR_REQUIRE_BANK=1`** turns the ratio-bank-dependent unit tests from
+  silent skips into hard failures (use it for an integration run on a configured
+  node; the default still skips on a clean checkout).
+- **`compare_triggers.py` strict mode** (opt-in, default off; the loudest +
+  strong-trigger detection gate is unchanged): `--max-all-ratio-deviation`,
+  `--max-weak-missed`, `--max-weak-extra`, `--require-match-fraction`, plus a
+  zero-matched guard (a strict run cannot pass vacuously). The hermetic
+  `test/multi_inspiral_fir/test_compare_triggers.py` locks in
+  strict-fails-while-default-passes on a synthetic trigger population.
+- **`MIFIR_ENFORCE_THROUGHPUT=1`** makes `run_throughput_nsbh.sbatch` a real
+  performance gate (total wall, summed-PROFILE filter wall, mean memory-bandwidth
+  utilization, peak power, and the batched-path assertion), off by default and
+  fully env-tunable for portability.
+- **Threshold contract**: `test/test_threshold.py` now asserts `threshold_only`
+  returns flat-index-sorted locations and buckets a multi-row case exactly as
+  the batched driver's `np.searchsorted` does.
+
 ## Honest caveats / future work
 - **Speedups are modest here because the templates are short (16 s).** FIR
   de-chirping attacks the memory wall of long-template FFTs, so its advantage
@@ -261,10 +298,17 @@ Also in round 3:
   host and returns each SNR series to host; for the full sub-solar bank, keeping
   the reference SNR on-device and batching across fine templates would reduce
   host transfers further.
-- Validation is single-segment, single sky point, zeroNoise + one injection.
-  Broader validation (Gaussian noise, multiple injections, sky grid, time
-  slides, tidal `SPAtmpltTidal` templates) is straightforward to add with this
-  harness but not yet run.
+- **Current coverage** (round-3 campaign, each a gated Slurm job): zeroNoise and
+  estimated-PSD / Gaussian fake-strain (PSD variation); single-, H1L1-, and
+  three-IFO; non-standard projections (left / right / left+right); short time
+  slides + multi-point sky grids (SNR gated always; sky/slide metadata gated on
+  the **wide** grid, report-only on the near-degenerate grid); single- and
+  multi-rate (4096→2048 Hz) banks; and odd / even tap counts. Each configuration
+  is a single injection on one data segment.
+  **Not yet run** (straightforward to add with this harness): multiple
+  simultaneous injections, long multi-segment data, and tidal `SPAtmpltTidal`
+  templates. (The older "single sky / no slides / no multi-rate / no even taps"
+  caveat was a *historical baseline* superseded by the round-3 campaign above.)
 
 ## Reproduce
 ```

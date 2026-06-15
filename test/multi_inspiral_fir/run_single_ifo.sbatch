@@ -29,6 +29,8 @@ HERE=${REPO}/test/multi_inspiral_fir
 BASE=/hildafs/projects/phy220048p/xhall/scratch/mifir
 D=${MIFIR_SINGLE_DIR:-${BASE}/single_ifo}
 mkdir -p "$D"
+source "${HERE}/_harness_lib.sh"
+assert_correctness_env
 
 EVENT=1187008882
 SR=2048
@@ -47,9 +49,10 @@ echo "================ node: $(hostname)  date: $(date) ================"
 [ -f "${BASE}/fine_bank.hdf" ] || { echo "ERROR: build ${BASE}/fine_bank.hdf first"; exit 1; }
 
 echo ">> [$(date +%T)] Creating injection"
-python3 ${REPO}/bin/pycbc_create_injections \
+run_required python3 ${REPO}/bin/pycbc_create_injections \
     --config-files ${HERE}/injection.ini --ninjections 1 --seed 1234 \
     --output-file ${D}/injection.hdf --force
+require_file "${D}/injection.hdf"
 
 COMMON_ARGS="--instruments H1 --projection standard \
   --trigger-time ${EVENT} --ra ${RA} --dec ${DEC} \
@@ -66,7 +69,12 @@ COMMON_ARGS="--instruments H1 --projection standard \
 FIR_ARGS="--bank-file ${BASE}/ratio_bank.hdf --fir-length 4096 --batch-size 64 \
   --template-normalization-method precalculated_sigma"
 
-rc=0
+new_run_stamp "$D" "${D}/brute_single.hdf" "${D}/fir_single.hdf"
+if [ "$rc" -ne 0 ]; then
+  echo ">> setup failed (rc=$rc) -- skipping search and comparison"
+  echo "================ done: $(date)  (exit ${rc}) ================"
+  exit ${rc}
+fi
 
 echo ">> [$(date +%T)] Brute pycbc_multi_inspiral (single IFO)"
 python3 ${REPO}/bin/pycbc_multi_inspiral $COMMON_ARGS \
@@ -80,6 +88,8 @@ python3 ${REPO}/bin/pycbc_multi_inspiral_fir $COMMON_ARGS \
     || { echo "ERROR: FIR run failed"; rc=1; }
 
 echo ">> [$(date +%T)] Comparing FIR vs brute"
+require_new_output "${D}/brute_single.hdf"
+require_new_output "${D}/fir_single.hdf"
 python3 ${HERE}/compare_triggers.py \
     --brute ${D}/brute_single.hdf --fir ${D}/fir_single.hdf \
     --tolerance 0.02 --report-snr 10 \

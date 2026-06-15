@@ -34,6 +34,9 @@ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_TH
 REPO=/hildafs/home/xhall/GitHub/pycbc
 HERE=${REPO}/test/multi_inspiral_fir
 D=${MIFIR_DIR:-/hildafs/projects/phy220048p/xhall/scratch/mifir}
+mkdir -p "$D"
+source "${HERE}/_harness_lib.sh"
+assert_correctness_env
 
 EVENT=1187008882
 SR=2048; FLOW=45
@@ -48,9 +51,10 @@ nvidia-smi -L || true
 [ -f "${D}/ratio_bank.hdf" ] || { echo "ERROR: build ratio_bank.hdf first (run_validation.sbatch)"; exit 1; }
 
 echo ">> [$(date +%T)] Creating injection (seeded, reproducible)"
-python3 ${REPO}/bin/pycbc_create_injections \
+run_required python3 ${REPO}/bin/pycbc_create_injections \
     --config-files ${HERE}/injection.ini --ninjections 1 --seed 1234 \
     --output-file ${D}/injection.hdf --force
+require_file "${D}/injection.hdf"
 
 COMMON_ARGS="--instruments H1 L1 --projection standard \
   --trigger-time ${EVENT} --ra ${RA} --dec ${DEC} \
@@ -67,8 +71,16 @@ COMMON_ARGS="--instruments H1 L1 --projection standard \
 FIR_ARGS="--bank-file ${D}/ratio_bank.hdf --fir-length 4096 --batch-size 64 \
   --template-normalization-method precalculated_sigma"
 
-# rc accumulates failures; job exits nonzero (Slurm FAILED) if any step fails.
-rc=0
+# rc (the verdict) is initialized in _harness_lib.sh before any setup; the job
+# exits nonzero (Slurm FAILED) if any step fails. Clear stale triggers and skip
+# the searches if setup failed.
+new_run_stamp "$D" "${D}/brute_triggers.hdf" "${D}/fir_cpu_triggers.hdf" \
+    "${D}/fir_cuda_triggers.hdf"
+if [ "$rc" -ne 0 ]; then
+  echo ">> setup failed (rc=$rc) -- skipping searches and comparison"
+  echo "================ done: $(date)  (exit ${rc}) ================"
+  exit ${rc}
+fi
 
 echo ">> [$(date +%T)] Brute (cpu)"
 python3 ${REPO}/bin/pycbc_multi_inspiral $COMMON_ARGS --processing-scheme cpu \
@@ -81,11 +93,25 @@ python3 ${REPO}/bin/pycbc_multi_inspiral_fir $COMMON_ARGS --processing-scheme cp
     || { echo "ERROR: FIR-cpu run failed"; rc=1; }
 
 echo ">> [$(date +%T)] FIR (cuda)"
+# --verbose so the INFO "FIR batch tile K=" sentinel is emitted; tee to a log and
+# keep the real pycbc exit via PIPESTATUS (the pipe would otherwise mask it).
 python3 ${REPO}/bin/pycbc_multi_inspiral_fir $COMMON_ARGS --processing-scheme cuda \
-    $FIR_ARGS --output ${D}/fir_cuda_triggers.hdf \
-    || { echo "ERROR: FIR-cuda run failed"; rc=1; }
+    $FIR_ARGS --output ${D}/fir_cuda_triggers.hdf --verbose 2>&1 \
+    | tee "${D}/fir_cuda.log"
+ec=${PIPESTATUS[0]}
+[ "$ec" -eq 0 ] || mark_fail "FIR-cuda run failed (exit $ec)"
+# The CUDA gate must actually use the batched GPU path, with no debug knob leak.
+assert_log_contains "${D}/fir_cuda.log" "FIR batch tile" \
+    "FIR-cuda did not use the batched GPU path"
+assert_log_absent "${D}/fir_cuda.log" "MIFIR_FORCE_HOST set" \
+    "FIR-cuda silently fell back to the host path"
+assert_log_absent "${D}/fir_cuda.log" "MIFIR_MAX_COARSE=" \
+    "FIR-cuda processed only a subset of coarse groups"
 
 echo ">> [$(date +%T)] ===== GATE: FIR-CUDA vs brute ====="
+require_new_output "${D}/brute_triggers.hdf"
+require_new_output "${D}/fir_cpu_triggers.hdf"
+require_new_output "${D}/fir_cuda_triggers.hdf"
 python3 ${HERE}/compare_triggers.py --brute ${D}/brute_triggers.hdf \
     --fir ${D}/fir_cuda_triggers.hdf --tolerance 0.02 --report-snr 15 \
     || { echo "GATE FAILED (FIR-CUDA vs brute)"; rc=1; }

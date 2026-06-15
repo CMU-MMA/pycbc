@@ -26,15 +26,26 @@ export PYTHONPATH=/hildafs/home/xhall/GitHub/pycbc:${PYTHONPATH:-}
 export PYCUDA_DEFAULT_NVCC_FLAGS="-ccbin /usr/bin/gcc"
 
 REPO=/hildafs/home/xhall/GitHub/pycbc
+HERE=${REPO}/test/multi_inspiral_fir
 cd ${REPO}
+source "${HERE}/_harness_lib.sh"
+assert_correctness_env
 
 echo "================ node: $(hostname)  date: $(date) ================"
 nvidia-smi -L || true
 
+# Each unit test is required: a failure must make the whole job exit nonzero
+# (the old script ended on a bare success echo, so a failed test still reported
+# Slurm COMPLETED 0:0). run_required records the failure in rc; we exit rc.
+echo ">> threshold unit tests (device-buffer threshold_only + sorted-locations)"
+run_required python3 test/test_threshold.py --scheme cpu
+run_required python3 test/test_threshold.py --scheme cuda
+
 echo ">> CPU unit tests"
-python3 test/test_multi_inspiral_fir.py --scheme cpu
+run_required python3 test/test_multi_inspiral_fir.py --scheme cpu
 
 echo ">> CUDA unit tests"
-python3 test/test_multi_inspiral_fir.py --scheme cuda
+run_required python3 test/test_multi_inspiral_fir.py --scheme cuda
 
-echo "================ done: $(date) ================"
+echo "================ done: $(date)  (exit ${rc}) ================"
+exit ${rc}

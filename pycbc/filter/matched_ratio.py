@@ -286,33 +286,66 @@ class _ScipyFFTBackend(object):
 # test_parallel_coarse_matches_serial).
 # ---------------------------------------------------------------------------
 _coarse_gen_bank = None
+_coarse_gen_bank_file = None
+_coarse_gen_open_args = None
 
 
-def coarse_gen_init(bank_file, filter_length, delta_f, dtype_str,
-                    low_frequency_cutoff, phase_order, approximant):
-    """ProcessPool initializer: open one RatioFilterBank per worker.
-
-    Spawned workers start under the default (CPU) scheme with no CUDA context,
-    so the coarse template is generated on the CPU exactly as the serial driver
-    would (the driver also generates the CPU LAL approximant; only the device
-    upload differs, and that does not change the samples).
+def _coarse_gen_open(bank_file):
+    """(Re)open this worker's RatioFilterBank for ``bank_file`` using the
+    bank-open arguments captured by :func:`coarse_gen_init`. The opened bank is
+    cached as the worker's current bank so it is only re-read from disk when the
+    driver advances to the next shard's bank file (see :func:`coarse_gen_one`).
     """
-    global _coarse_gen_bank
+    global _coarse_gen_bank, _coarse_gen_bank_file
     from pycbc.waveform.bank import RatioFilterBank
+    (filter_length, delta_f, dtype_str, low_frequency_cutoff,
+     phase_order, approximant) = _coarse_gen_open_args
     _coarse_gen_bank = RatioFilterBank(
         bank_file, filter_length, delta_f, np.dtype(dtype_str),
         low_frequency_cutoff=low_frequency_cutoff,
         phase_order=phase_order, approximant=approximant)
+    _coarse_gen_bank_file = bank_file
 
 
-def coarse_gen_one(coarse_idx):
+def coarse_gen_init(bank_file, filter_length, delta_f, dtype_str,
+                    low_frequency_cutoff, phase_order, approximant):
+    """ProcessPool initializer: capture the (shard-independent) bank-open
+    arguments and open the first shard's RatioFilterBank in this worker.
+
+    Spawned/forked workers start under the default (CPU) scheme with no CUDA
+    context, so the coarse template is generated on the CPU exactly as the
+    serial driver would (the driver also generates the CPU LAL approximant; only
+    the device upload differs, and that does not change the samples).
+
+    The read-once driver reuses ONE worker pool across all of a segment's
+    ratio-bank shards (the pool must be forked before CUDA init, so it cannot be
+    recreated per shard). ``filter_length``/``delta_f``/the cutoffs depend only
+    on the segment, not the bank, so they are captured once here;
+    :func:`coarse_gen_one` re-opens the bank in place whenever the driver passes
+    a different shard's ``bank_file``.
+    """
+    global _coarse_gen_open_args
+    _coarse_gen_open_args = (filter_length, delta_f, dtype_str,
+                             low_frequency_cutoff, phase_order, approximant)
+    _coarse_gen_open(bank_file)
+
+
+def coarse_gen_one(coarse_idx, bank_file=None):
     """Generate one coarse template in a worker; return (FD samples, attrs).
+
+    ``bank_file`` selects the shard bank: when it differs from the worker's
+    currently-open bank the worker re-opens it in place (the read-once driver
+    loops a segment's shards through one persistent pool). ``None`` (the
+    default) keeps the bank opened by :func:`coarse_gen_init` -- the
+    single-shard driver path and the unit tests.
 
     ``attrs`` carries exactly the scalar attributes that
     ``FilterBank.__getitem__`` attaches and that ``compute_reference_snr`` (via
     the cached ``sigmasq``) and ``matched_filter_core`` consume, so the driver
     can rebuild an identical template on the device.
     """
+    if bank_file is not None and bank_file != _coarse_gen_bank_file:
+        _coarse_gen_open(bank_file)
     ht = _coarse_gen_bank.get_coarse_template(int(coarse_idx))
     attrs = {
         'f_lower': ht.f_lower,

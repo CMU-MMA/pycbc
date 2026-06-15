@@ -29,6 +29,8 @@ HERE=${REPO}/test/multi_inspiral_fir
 BASE=/hildafs/projects/phy220048p/xhall/scratch/mifir
 D=${MIFIR_EVEN_DIR:-${BASE}/even_taps}
 mkdir -p "$D"
+source "${HERE}/_harness_lib.sh"
+assert_correctness_env
 
 EVENT=1187008882
 SR=2048
@@ -48,14 +50,14 @@ echo "================ node: $(hostname)  date: $(date) ================"
 
 if [ ! -f "${D}/ratio_bank_even250.hdf" ]; then
   echo ">> [$(date +%T)] Building even-tap ratio bank"
-  python3 ${REPO}/bin/pycbc_fir_bank \
+  run_required python3 ${REPO}/bin/pycbc_fir_bank \
       --coarse-bank ${BASE}/coarse_bank.hdf --fine-bank ${BASE}/fine_bank.hdf \
       --output-file ${D}/ratio_bank_even250.hdf \
       --f-low ${FLOW} --sample-rate ${SR} --delta-f 0.01 \
       --n-taps 250 --max-taps 510 --tap-step 100 --min-match 0.99 \
       --search-depth 2 --decimation-factor 64 \
-      --psd-model ${PSD_MODEL} --n-processes 16 \
-      || { echo "ERROR: even-tap ratio bank build failed"; exit 1; }
+      --psd-model ${PSD_MODEL} --n-processes 16
+  require_file "${D}/ratio_bank_even250.hdf"
   echo ">> [$(date +%T)] even-tap ratio bank built"
 else
   echo ">> even-tap ratio bank already present, skipping build"
@@ -81,7 +83,12 @@ COMMON_ARGS="--instruments H1 L1 --projection standard \
 FIR_ARGS="--bank-file ${D}/ratio_bank_even250.hdf --fir-length 4096 --batch-size 64 \
   --template-normalization-method precalculated_sigma"
 
-rc=0
+new_run_stamp "$D" "${D}/brute_even.hdf" "${D}/fir_even.hdf"
+if [ "$rc" -ne 0 ]; then
+  echo ">> setup failed (rc=$rc) -- skipping search and comparison"
+  echo "================ done: $(date)  (exit ${rc}) ================"
+  exit ${rc}
+fi
 
 echo ">> [$(date +%T)] Brute pycbc_multi_inspiral"
 python3 ${REPO}/bin/pycbc_multi_inspiral $COMMON_ARGS \
@@ -95,6 +102,8 @@ python3 ${REPO}/bin/pycbc_multi_inspiral_fir $COMMON_ARGS \
     || { echo "ERROR: FIR run failed"; rc=1; }
 
 echo ">> [$(date +%T)] Comparing FIR vs brute"
+require_new_output "${D}/brute_even.hdf"
+require_new_output "${D}/fir_even.hdf"
 python3 ${HERE}/compare_triggers.py \
     --brute ${D}/brute_even.hdf --fir ${D}/fir_even.hdf \
     --tolerance 0.02 --report-snr 15 \

@@ -47,6 +47,19 @@ from utils import parse_args_all_schemes, simple_exit
 _scheme, _context = parse_args_all_schemes("MultiInspiralFIR")
 
 
+def _bank_or_skip(test, path):
+    """Resolve a ratio-bank-dependent test's input. By default a missing bank
+    skips the test (these checks need a built bank that only exists on a
+    configured cluster). With MIFIR_REQUIRE_BANK=1 a missing bank is instead a
+    hard FAILURE -- use that in the integration suite so a clean checkout cannot
+    silently no-op the bank-backed coverage. Returns the path when present."""
+    if os.path.exists(path):
+        return path
+    if os.environ.get("MIFIR_REQUIRE_BANK") == "1":
+        test.fail(f"required ratio bank missing (MIFIR_REQUIRE_BANK=1): {path}")
+    test.skipTest(f"no ratio bank at {path}")
+
+
 class TestRatioEngineSNRSeries(unittest.TestCase):
     """Suite A: the reconstructed SNR(t) matches the peak-finder kernel."""
 
@@ -286,8 +299,7 @@ class TestFIRvsBruteMatchedFilter(unittest.TestCase):
         d = os.environ.get('MIFIR_DIR',
                            '/hildafs/projects/phy220048p/xhall/scratch/mifir')
         path = os.path.join(d, 'ratio_bank.hdf')
-        if not os.path.exists(path):
-            return None
+        _bank_or_skip(self, path)  # skip (or fail under MIFIR_REQUIRE_BANK)
         flow = 45.0
         sample_rate = 2048
         tlen = 32768            # 16 s at 2048 Hz (> the ~10-13 s templates)
@@ -400,8 +412,7 @@ class TestParallelCoarseGen(unittest.TestCase):
         d = os.environ.get('MIFIR_DIR',
                            '/hildafs/projects/phy220048p/xhall/scratch/mifir')
         path = os.path.join(d, 'ratio_bank.hdf')
-        if not os.path.exists(path):
-            self.skipTest(f"no ratio bank at {path}")
+        _bank_or_skip(self, path)
         flow = 45.0
         sample_rate = 2048
         tlen = 32768
@@ -520,8 +531,7 @@ class TestTapFidelity(unittest.TestCase):
         d = os.environ.get('MIFIR_DIR',
                            '/hildafs/projects/phy220048p/xhall/scratch/mifir')
         path = os.path.join(d, 'ratio_bank.hdf')
-        if not os.path.exists(path):
-            self.skipTest(f"no ratio bank at {path}")
+        _bank_or_skip(self, path)
         with h5py.File(path, 'r') as f:
             fg = f['fir_data']
             ck = [k for k in fg.keys() if k.isdigit()]
