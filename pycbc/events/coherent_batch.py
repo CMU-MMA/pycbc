@@ -1,0 +1,423 @@
+# Copyright (C) 2026
+#
+# This program is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the
+# Free Software Foundation; either version 3 of the License, or (at your
+# option) any later version.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General
+# Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
+
+"""Batched coherent combine for ``pycbc_multi_inspiral_fir``.
+
+The per-template coherent statistic in ``pycbc.events.coherent`` is correct but
+host-latency bound: ``pycbc_multi_inspiral_fir`` calls it once per fine template
+(tens to hundreds of thousands per shard), each call a short sequence of small
+numpy ops. Once the fine-template SNR reconstruction was batched onto the GPU,
+this per-template Python orchestration became the dominant cost (~90%+ of the
+per-shard wall on the dense nsns bank).
+
+This module computes the *same* statistic for a whole tile of K fine templates
+at once. The per-template trigger sets are concatenated along a single flat
+trigger axis carrying a template-id label, and the coincident/coherent/null SNR
+math runs once over that flat axis instead of K times. The arithmetic per
+trigger is identical to the per-template path (same dtypes, same 2-term
+reduction order for the 2-detector network), so the result is **bit-for-bit
+identical** to ``pycbc.events.coherent`` -- this is a batching/throughput change,
+not a change to the statistic. See ``coherent_tile_segment`` for the contract and
+``test/test_multi_inspiral_fir.py::test_coherent_batch_matches_serial`` for the
+parity gate.
+
+The per-template event bookkeeping (``new_template`` / per-template clustering /
+``finalize_template_events``) keeps its per-template semantics in the driver; only
+the statistic math is batched here.
+"""
+import numpy as np
+
+from . import coherent as coh
+from . import ranking
+
+
+def coinc_indexes_2det(idx_dict, time_delay_idx, wraparound, instruments):
+    """Vectorised, bit-identical 2-detector coincidence.
+
+    ``coherent.get_coinc_indexes`` (via ``get_coinc_indexes_cython_twodet_
+    twocoinc``) is an O(n1*n2) double loop: for each detector-1 index, in order,
+    it scans all of detector 2 and emits the geocentric position ``cpos1`` once
+    per match. On the dense nsns bank, with loud data producing tens of thousands
+    of single-detector crossings per template, that quadratic scan dominates the
+    whole search.
+
+    This computes the identical result in O((n1+n2) log n2): for each detector-1
+    geocentric position, count detector-2 positions equal to it
+    (``searchsorted`` on the sorted detector-2 positions) and repeat the value
+    that many times -- preserving detector-1 order and per-position multiplicity,
+    so the returned array equals the Cython output element-for-element. Validated
+    against ``coherent.get_coinc_indexes`` in
+    ``test_coherent_batch_matches_serial`` /
+    ``test_coinc_indexes_2det_matches_cython``.
+
+    Parameters
+    ----------
+    idx_dict : dict[str, np.ndarray]
+        Per-detector above-threshold indices (already window-filtered).
+    time_delay_idx : dict[str, int]
+        Per-detector geocenter time-delay index (the coincidence offset).
+    wraparound : dict[str, int]
+        Per-detector wrap length.
+    instruments : list[str]
+        Detector names in the order ``get_coinc_indexes`` would see
+        (``list(idx_dict.keys())``); the FIR driver builds ``idx_dict`` in this
+        order.
+
+    Returns
+    -------
+    np.ndarray
+        Geocentric coincident indices, same dtype/order/multiplicity as the
+        Cython reference.
+    """
+    i0, i1 = instruments[0], instruments[1]
+    a1 = idx_dict[i0]
+    a2 = idx_dict[i1]
+    if len(a1) == 0 or len(a2) == 0:
+        return np.array([], dtype=a1.dtype)
+    cpos1 = (a1 - time_delay_idx[i0]) % wraparound[i0]
+    cpos2 = (a2 - time_delay_idx[i1]) % wraparound[i1]
+    s2 = np.sort(cpos2)
+    lo = np.searchsorted(s2, cpos1, side='left')
+    hi = np.searchsorted(s2, cpos1, side='right')
+    return np.repeat(cpos1, hi - lo)
+
+
+def build_projection_matrices(f_plus, f_cross, sigma_k, instruments,
+                              projection="standard"):
+    """Vectorised ``coherent.get_projection_matrix`` over a tile of K templates.
+
+    The projection matrix is scale-invariant in the overall sensitivity
+    ``sigma``, so it is mathematically the same for every fine template in a
+    coarse group -- but the per-template path rebuilds it from that template's
+    ``sigma = sqrt(coarse_sigmasq) * sig_rescale`` and the float rounding of that
+    rebuild depends on the absolute scale. To stay *bit-identical* to the
+    per-template path (and so make the threshold cuts land on exactly the same
+    triggers) we rebuild it per template here too, just vectorised over K. The
+    element-wise expression matches ``get_projection_matrix`` exactly, so for any
+    one template ``build_projection_matrices(...)[k]`` equals
+    ``get_projection_matrix(fp, fc, sigma_k_dict)``.
+
+    Parameters
+    ----------
+    f_plus, f_cross : dict
+        ``{ifo: scalar}`` antenna responses at the (single) sky position.
+    sigma_k : numpy.ndarray, shape (K, nifo)
+        Per-template per-detector sensitivity ``sigma``, columns ordered as
+        ``sorted(instruments)`` (matching ``get_projection_matrix``'s
+        ``sorted(sigma.keys())``).
+    instruments : list
+        Detector names; ``sorted`` here to match the reference key order.
+    projection : {'standard', 'left', 'right'}
+        Polarisation projection.
+
+    Returns
+    -------
+    numpy.ndarray, shape (K, nifo, nifo)
+        ``float64`` for 'standard', ``complex128`` for 'left'/'right' (matching
+        the reference dtype).
+    """
+    keys = sorted(instruments)
+    fp = np.array([f_plus[ifo] for ifo in keys], dtype=np.float64)   # (nifo,)
+    fc = np.array([f_cross[ifo] for ifo in keys], dtype=np.float64)
+    # Weighted antenna responses per template: (K, nifo).
+    w_p = sigma_k * fp[None, :]
+    w_c = sigma_k * fc[None, :]
+    # Per-template dot products (sum over the detector axis): (K,).
+    pp = np.einsum('ka,ka->k', w_p, w_p)
+    cc = np.einsum('ka,ka->k', w_c, w_c)
+    pc = np.einsum('ka,ka->k', w_p, w_c)
+    # Per-template outer products: (K, nifo, nifo).
+    opp = w_p[:, :, None] * w_p[:, None, :]
+    occ = w_c[:, :, None] * w_c[:, None, :]
+    opc = w_p[:, :, None] * w_c[:, None, :]
+    ocp = w_c[:, :, None] * w_p[:, None, :]
+    if projection == "standard":
+        denom = pp * cc - pc ** 2
+        proj = (cc[:, None, None] * opp
+                + pp[:, None, None] * occ
+                - pc[:, None, None] * (opc + ocp)) / denom[:, None, None]
+    elif projection == "left":
+        denom = pp + cc
+        proj = (opp + occ + (opc - ocp) * 1j) / denom[:, None, None]
+    elif projection == "right":
+        denom = pp + cc
+        proj = (opp + occ + (ocp - opc) * 1j) / denom[:, None, None]
+    else:
+        raise ValueError(
+            f'Unknown projection: {projection}. Allowed values are: '
+            '"standard", "left", and "right"')
+    return proj
+
+
+def _coincident_snr_flat(snr_flat, threshold):
+    """Flat-axis ``coherent.coincident_snr`` magnitude + threshold mask.
+
+    ``snr_flat`` is ``(nifo, N)`` complex64 (the coincident-trigger SNRs already
+    gathered per detector). Returns ``(rho_coinc, keep_mask)`` where
+    ``rho_coinc`` is float32 -- identical element-wise to the reference
+    (``abs(sqrt(sum_ifo snr*conj))``); the per-element reduction is over the
+    detector axis exactly as in the serial path.
+    """
+    rho_coinc = np.abs(np.sqrt(np.sum(snr_flat * snr_flat.conj(), axis=0)))
+    return rho_coinc, rho_coinc > threshold
+
+
+def _coherent_snr_flat(snr_flat, tlab, sigma_k, f_plus, f_cross, instruments,
+                       projection):
+    """Flat-axis coherent ``rho_coh``, bit-identical to ``coherent.coherent_snr``.
+
+    ``coherent_snr`` forms ``rho_coh = abs(sqrt(sum(np.inner(snr.conj().T, P).T *
+    snr)))``, and ``get_projection_matrix`` builds ``P`` from ``np.dot`` /
+    ``np.outer``. Both use fused multiply-adds internally, so reproducing them
+    with explicit element-wise arithmetic differs by ~1 ULP -- which, although ~9
+    orders of magnitude below the float32 the result is finally stored in, could
+    in principle flip a trigger sitting exactly on the coherent/null threshold. To
+    eliminate even that measure-zero risk we call the *identical* reference
+    ``get_projection_matrix`` + ``np.inner`` here, once per template block: the
+    flat trigger axis is grouped by template (``tlab`` is sorted, contiguous
+    blocks) and the projection matrix is constant within a block, so each block
+    sees exactly the inputs the serial path would. The number of blocks is the
+    number of templates with a surviving coincident trigger (a small minority), so
+    this stays cheap while the (large) per-trigger work was already vectorised
+    upstream.
+
+    Parameters
+    ----------
+    snr_flat : numpy.ndarray, shape (nifo, N), complex64
+        Per-detector coincident-trigger SNRs, grouped by template along axis 1.
+    tlab : numpy.ndarray, shape (N,)
+        Template id of each flat trigger (sorted ascending / contiguous blocks).
+    sigma_k : numpy.ndarray, shape (K, nifo)
+        Per-template per-detector sensitivity (columns ordered as ``instruments``).
+    f_plus, f_cross : dict[str, float]
+    instruments : list[str]
+    projection : {'standard', 'left', 'right'}
+
+    Returns
+    -------
+    numpy.ndarray, shape (N,), float64
+        ``rho_coh`` for every flat trigger.
+    """
+    N = snr_flat.shape[1]
+    rho_coh = np.empty(N, dtype=np.float64)
+    uniq = np.unique(tlab)
+    bnd = np.append(np.searchsorted(tlab, uniq), N)
+    for bi, k in enumerate(uniq):
+        s0, s1 = bnd[bi], bnd[bi + 1]
+        sigma = {ifo: sigma_k[k, a] for a, ifo in enumerate(instruments)}
+        proj = coh.get_projection_matrix(f_plus, f_cross, sigma,
+                                         projection=projection)
+        snr_array = snr_flat[:, s0:s1]
+        # Identical to coherent.coherent_snr (same np.inner, same builtin sum).
+        snr_proj = np.inner(snr_array.conj().transpose(), proj)
+        rho_coh2 = sum(snr_proj.transpose() * snr_array)
+        rho_coh[s0:s1] = np.abs(np.sqrt(rho_coh2))
+    return rho_coh
+
+
+def coherent_tile_segment(
+        instruments, idx_tile, get_series, sigma_k, f_plus, f_cross,
+        time_delay_idx_window, time_delay_idx_slide, wraparound,
+        nifo_sngl_snr_threshold, coinc_threshold, projection,
+        do_null_cut, null_min, null_grad, null_step,
+        chisq_index, chisq_nhigh):
+    """Batched coherent combine for one (segment, slide, sky position) over a
+    tile of K fine templates. Two-detector network only (the production directed
+    search); raises for nifo != 2 so the caller falls back to the per-template
+    reference.
+
+    Parameters
+    ----------
+    instruments : list[str]
+        The (already sorted) detector names; ``len == 2``.
+    idx_tile : dict[str, list[np.ndarray]]
+        ``idx_tile[ifo][k]`` = above-threshold time indices (int) for template k,
+        detector ifo, in that detector's analyze frame (as produced by the
+        threshold). Length-K list. (Already on the host -- the coincidence needs
+        only these indices, no SNR series.)
+    get_series : callable
+        ``get_series(k, ifo) -> complex64 ndarray`` returning the full SNR series
+        for template k, detector ifo over the analyze slice (host numpy). Called
+        ONLY for templates that have at least one coincident trigger, so the
+        driver's lazy device->host pull is preserved: templates with no
+        coincidence (the majority) never copy their series off the GPU.
+    sigma_k : np.ndarray, shape (K, nifo)
+        Per-template ``sigma`` (columns ordered as ``instruments``).
+    f_plus, f_cross : dict[str, float]
+        Antenna responses at this sky position.
+    time_delay_idx_window : dict[str, int]
+        Time-delay indices used for the per-detector window filter (slide 0 in
+        the serial path).
+    time_delay_idx_slide : dict[str, int]
+        Time-delay indices for *this* slide (the coincidence offset / detector
+        frame). Equal to ``time_delay_idx_window`` for the zero-lag search.
+    wraparound : dict[str, int]
+        Per-detector series length for the periodic wrap.
+    nifo_sngl_snr_threshold, coinc_threshold : int, float
+    projection : {'standard', 'left', 'right'}
+    do_null_cut, null_min, null_grad, null_step, chisq_index, chisq_nhigh
+        Null-cut / reweighting parameters (passed through unchanged).
+
+    Returns
+    -------
+    list[dict | None]
+        Length-K list. Entry k is ``None`` if template k has no surviving network
+        trigger in this segment; otherwise a dict with the per-trigger arrays the
+        driver writes to the EventManager (all already sliced to template k):
+        ``coinc_idx``, ``coinc_idx_det_frame`` (dict), ``coherent_ifo_trigs``
+        (dict), ``rho_coh``, ``null``, ``rho_coinc``, ``reweighted_snr``,
+        ``network_chisq`` (real), ``num_events``.
+    """
+    nifo = len(instruments)
+    if nifo != 2:
+        raise NotImplementedError(
+            "coherent_tile_segment supports the 2-detector network only; "
+            "use the per-template reference for nifo != 2.")
+    if projection == 'left+right':
+        raise NotImplementedError(
+            "coherent_tile_segment does not implement the 'left+right' "
+            "projection; use the per-template reference.")
+    K = len(idx_tile[instruments[0]])
+
+    # --- Per-template coincidence (the one ragged step) -------------------
+    # Window-filter each detector's indices (vectorised intent, but the arrays
+    # are per template), then the 2-detector coincidence (cheap Cython). The
+    # output coinc_idx[k] is in geocentric time, ordered exactly as the serial
+    # path produces it.
+    coinc_idx_k = [None] * K
+    n_coinc = np.zeros(K, dtype=np.intp)
+    for k in range(K):
+        idx_dict = {}
+        for ifo in instruments:
+            ii = idx_tile[ifo][k]
+            lo = time_delay_idx_window[ifo]
+            hi = lo + wraparound[ifo]
+            idx_dict[ifo] = ii[np.logical_and(ii > lo, ii < hi)]
+        ci = coinc_indexes_2det(
+            idx_dict, time_delay_idx_slide, wraparound, instruments)
+        coinc_idx_k[k] = ci
+        n_coinc[k] = len(ci)
+
+    if n_coinc.sum() == 0:
+        return [None] * K
+
+    # --- Flatten the coincident triggers across templates -----------------
+    # tlab[i] = which template flat trigger i belongs to. coinc_idx_flat the
+    # geocentric index. Gather each detector's SNR at the (wrapped) detector
+    # frame index from that template's full series.
+    tlab = np.repeat(np.arange(K), n_coinc)
+    coinc_idx_flat = np.concatenate(coinc_idx_k) if K else np.array([], int)
+    # Per-template flat-axis slice boundaries (n_coinc is the block size).
+    blk = np.append(0, np.cumsum(n_coinc))
+    snr_flat = np.empty((nifo, len(coinc_idx_flat)), dtype=np.complex64)
+    det_frame_flat = {}
+    for ifo in instruments:
+        det_frame_flat[ifo] = (
+            (coinc_idx_flat + time_delay_idx_slide[ifo]) % wraparound[ifo])
+    # Pull each coincident template's SNR series to the host once (both
+    # detectors) and gather the coincident-trigger values.
+    for k in range(K):
+        m = n_coinc[k]
+        if not m:
+            continue
+        s0, s1 = blk[k], blk[k + 1]
+        for a, ifo in enumerate(instruments):
+            series = get_series(k, ifo)
+            snr_flat[a, s0:s1] = series[det_frame_flat[ifo][s0:s1]]
+
+    # --- coincident_snr: cut 1 (rho_coinc > coinc_threshold) --------------
+    rho_coinc, keep = _coincident_snr_flat(snr_flat, coinc_threshold)
+    if not keep.any():
+        return [None] * K
+    tlab = tlab[keep]
+    coinc_idx_flat = coinc_idx_flat[keep]
+    snr_flat = snr_flat[:, keep]
+    rho_coinc = rho_coinc[keep]
+
+    # --- coherent_snr: cut 2 (rho_coh > coinc_threshold) ------------------
+    rho_coh = _coherent_snr_flat(snr_flat, tlab, sigma_k, f_plus, f_cross,
+                                 instruments, projection)
+    above = rho_coh > coinc_threshold
+    if not above.any():
+        return [None] * K
+    tlab = tlab[above]
+    coinc_idx_flat = coinc_idx_flat[above]
+    snr_flat = snr_flat[:, above]
+    rho_coinc = rho_coinc[above]
+    rho_coh = rho_coh[above]
+
+    # --- null_snr: cut 3 (null cut) ---------------------------------------
+    null2 = rho_coinc ** 2 - rho_coh ** 2
+    null2 = np.where(null2 < 0, 0.0, null2)
+    null = null2 ** 0.5
+    if do_null_cut:
+        keepn = (
+            ((null < null_min) & (rho_coh <= null_step))
+            | ((null < ((rho_coh - null_step) * null_grad + null_min))
+               & (rho_coh > null_step)))
+        tlab = tlab[keepn]
+        coinc_idx_flat = coinc_idx_flat[keepn]
+        snr_flat = snr_flat[:, keepn]
+        rho_coinc = rho_coinc[keepn]
+        rho_coh = rho_coh[keepn]
+        null = null[keepn]
+    if len(tlab) == 0:
+        return [None] * K
+
+    # --- network chisq + reweighting (chisq stubbed to 0) -----------------
+    # chisq is stubbed to zero in the FIR path, so network_chisq == 0 and the
+    # newsnr reduces to rho_coh; keep the identical newsnr -> reweight chain
+    # (vectorised over the flat axis) so the result matches the serial path even
+    # if the stub is ever lifted.
+    network_chisq = np.zeros(len(tlab), dtype=np.float64)
+    reweighted = ranking.newsnr(rho_coh, network_chisq,
+                                q=chisq_index, n=chisq_nhigh)
+    reweighted = coh.reweight_snr_by_null(
+        reweighted, null, rho_coh,
+        null_min=null_min, null_grad=null_grad, null_step=null_step)
+
+    # Recompute the detector-frame indices for the survivors and gather the
+    # per-detector coherent trigger SNRs (== the carried snr_flat, but recomputed
+    # from coinc_idx to match the serial path's coinc_idx_det_frame exactly).
+    det_frame_surv = {
+        ifo: (coinc_idx_flat + time_delay_idx_slide[ifo]) % wraparound[ifo]
+        for ifo in instruments}
+
+    # --- Scatter the flat survivors back to per-template event dicts -------
+    out = [None] * K
+    order = np.argsort(tlab, kind='stable')          # group by template, keep order
+    tlab_s = tlab[order]
+    bnd = np.searchsorted(tlab_s, np.arange(K + 1))
+    for k in range(K):
+        s0, s1 = bnd[k], bnd[k + 1]
+        if s1 == s0:
+            continue
+        sel = order[s0:s1]
+        out[k] = {
+            'coinc_idx': coinc_idx_flat[sel],
+            'coinc_idx_det_frame': {ifo: det_frame_surv[ifo][sel]
+                                    for ifo in instruments},
+            'coherent_ifo_trigs': {
+                ifo: snr_flat[a][sel]
+                for a, ifo in enumerate(instruments)},
+            'rho_coh': rho_coh[sel],
+            'null': null[sel],
+            'rho_coinc': rho_coinc[sel],
+            'reweighted_snr': reweighted[sel],
+            'network_chisq': network_chisq[sel],
+            'num_events': int(s1 - s0),
+        }
+    return out

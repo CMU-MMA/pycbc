@@ -541,6 +541,227 @@ class TestTapFidelity(unittest.TestCase):
             f"min tap match {matches.min():.4f} < 0.99")
 
 
+class TestCoherentBatch(unittest.TestCase):
+    """Suite G: the batched coherent combine (pycbc.events.coherent_batch) is
+    bit-for-bit identical to the per-template path it replaces.
+
+    The driver folds the per-template coherent statistic of a whole tile of K
+    fine templates into one vectorised pass over a flat trigger axis. This is a
+    throughput change, not a change to the statistic, so for every template the
+    batched per-template result must equal the serial cascade
+    (get_coinc_indexes -> coincident_snr -> get_projection_matrix ->
+    coherent_snr -> null_snr -> network_chisq -> newsnr -> reweight_snr_by_null)
+    exactly. Pure host numpy (no scheme dependence); the math is identical on CPU
+    and CUDA because the driver pulls the SNR series to the host before this
+    step."""
+
+    @staticmethod
+    def _serial_one_template(idx, snr_dict, sigma, fp, fc, tdi_win, tdi_slide,
+                             wrap, instruments, nifo_sngl_thr, coinc_thr,
+                             projection, do_null_cut, null_min, null_grad,
+                             null_step, q, n):
+        """Reproduce bin/pycbc_multi_inspiral_fir's coherent block for ONE
+        template (nifo=2, single slide+position). Returns None or the output
+        dict, matching coherent_batch.coherent_tile_segment's per-template
+        entry."""
+        from pycbc.events import coherent as coh
+        from pycbc.events import ranking
+        nifo = len(instruments)
+        idx_dict = {
+            ifo: idx[ifo][np.logical_and(idx[ifo] > tdi_win[ifo],
+                                         idx[ifo] < tdi_win[ifo] + wrap[ifo])]
+            for ifo in instruments}
+        coinc_idx = coh.get_coinc_indexes(idx_dict, tdi_slide, nifo_sngl_thr,
+                                          wrap)
+        if len(coinc_idx) == 0:
+            return None
+        rho_coinc, coinc_idx, coinc_triggers = coh.coincident_snr(
+            snr_dict, coinc_idx, coinc_thr, tdi_slide)
+        if len(coinc_idx) != 0 and nifo > 1:
+            fpd = {ifo: fp[ifo] for ifo in instruments}
+            fcd = {ifo: fc[ifo] for ifo in instruments}
+            project = coh.get_projection_matrix(fpd, fcd, sigma,
+                                                projection=projection)
+            (rho_coh, coinc_idx, coinc_triggers, rho_coinc) = coh.coherent_snr(
+                coinc_triggers, coinc_idx, coinc_thr, project, rho_coinc)
+            if len(coinc_idx) != 0:
+                (null, rho_coh, rho_coinc, coinc_idx,
+                 coinc_triggers) = coh.null_snr(
+                    rho_coh, rho_coinc, apply_cut=do_null_cut,
+                    null_min=null_min, null_grad=null_grad, null_step=null_step,
+                    snrv=coinc_triggers, index=coinc_idx)
+        if len(coinc_idx) == 0:
+            return None
+        coinc_idx_det_frame = {
+            ifo: (coinc_idx + tdi_slide[ifo]) % wrap[ifo]
+            for ifo in instruments}
+        coherent_ifo_trigs = {
+            ifo: snr_dict[ifo][coinc_idx_det_frame[ifo]] for ifo in instruments}
+        num_events = len(rho_coh)
+        chisq = {ifo: np.zeros(num_events, np.float32) for ifo in instruments}
+        chisq_dof = {ifo: np.ones(num_events, np.int32) for ifo in instruments}
+        network_chisq_dict = coh.network_chisq(chisq, chisq_dof,
+                                               coherent_ifo_trigs)
+        reweighted_snr = ranking.newsnr(rho_coh, network_chisq_dict, q=q, n=n)
+        reweighted_snr = coh.reweight_snr_by_null(
+            reweighted_snr, null, rho_coh, null_min=null_min,
+            null_grad=null_grad, null_step=null_step)
+        return {
+            'coinc_idx': coinc_idx,
+            'coinc_idx_det_frame': coinc_idx_det_frame,
+            'coherent_ifo_trigs': coherent_ifo_trigs,
+            'rho_coh': rho_coh, 'null': null, 'rho_coinc': rho_coinc,
+            'reweighted_snr': reweighted_snr,
+            'network_chisq': np.real(network_chisq_dict),
+            'num_events': num_events}
+
+    def _run_case(self, projection, do_null_cut, seed):
+        from pycbc.events import coherent_batch as cb
+        rng = np.random.RandomState(seed)
+        instruments = ['H1', 'L1']
+        K = 40
+        L = 4096
+        wrap = {ifo: L for ifo in instruments}
+        # Small per-detector time delays (geocentric -> detector frame).
+        tdi = {'H1': 0, 'L1': 7}
+        coinc_thr = 4.0
+        sngl_thr = 4.0
+        nifo_sngl_thr = 2
+        null_min, null_grad, null_step = 5.25, 0.2, 20.0
+        q, n = 6.0, 2.0
+        # Antenna patterns + per-template sigma (built the same way the driver
+        # does so the projection matrices match bit-for-bit).
+        fp = {'H1': 0.8, 'L1': -0.5}
+        fc = {'H1': 0.3, 'L1': 0.9}
+        coarse_sigmasq = {'H1': 1.7e43, 'L1': 2.1e43}
+        sig_rescale = rng.uniform(0.5, 1.5, size=K).astype(np.float64)
+        sigma_k = np.empty((K, len(instruments)), dtype=np.float64)
+        for a, ifo in enumerate(instruments):
+            sigma_k[:, a] = np.sqrt(coarse_sigmasq[ifo] * sig_rescale ** 2)
+
+        idx_tile = {ifo: [] for ifo in instruments}
+        snr_full_tile = {ifo: [] for ifo in instruments}
+        for k in range(K):
+            snr = {ifo: (rng.randn(L) + 1j * rng.randn(L)).astype(np.complex64)
+                   * 0.3 for ifo in instruments}
+            # Seed coincident spikes (same geocentric index in both detectors)
+            # plus single-detector spikes, with a spread of amplitudes so the
+            # coinc / coherent / null cuts each reject some triggers.
+            n_coinc = rng.randint(0, 8)
+            gs = rng.choice(np.arange(50, L - 50), size=n_coinc, replace=False)
+            for g in gs:
+                amp = rng.uniform(2.5, 12.0)
+                for ifo in instruments:
+                    df = (int(g) + tdi[ifo]) % L
+                    ph = rng.uniform(0, 2 * np.pi)
+                    snr[ifo][df] = amp * np.exp(1j * ph)
+            # A few single-detector loud points (no coincidence).
+            for ifo in instruments:
+                for _ in range(rng.randint(0, 5)):
+                    p = rng.randint(0, L)
+                    snr[ifo][p] = rng.uniform(4.5, 9.0) * np.exp(
+                        1j * rng.uniform(0, 2 * np.pi))
+            for ifo in instruments:
+                snr_full_tile[ifo].append(snr[ifo])
+                ii = np.flatnonzero(np.abs(snr[ifo]) > sngl_thr).astype(np.int32)
+                idx_tile[ifo].append(ii)
+
+        def get_series(k, ifo):
+            return snr_full_tile[ifo][k]
+
+        batched = cb.coherent_tile_segment(
+            instruments, idx_tile, get_series, sigma_k, fp, fc,
+            tdi, tdi, wrap, nifo_sngl_thr, coinc_thr, projection,
+            do_null_cut, null_min, null_grad, null_step, q, n)
+
+        n_with_events = 0
+        for k in range(K):
+            ref = self._serial_one_template(
+                {ifo: idx_tile[ifo][k] for ifo in instruments},
+                {ifo: snr_full_tile[ifo][k] for ifo in instruments},
+                {ifo: sigma_k[k, a] for a, ifo in enumerate(instruments)},
+                fp, fc, tdi, tdi, wrap, instruments, nifo_sngl_thr, coinc_thr,
+                projection, do_null_cut, null_min, null_grad, null_step, q, n)
+            got = batched[k]
+            if ref is None:
+                self.assertIsNone(
+                    got, f"template {k}: batched has events but serial has none")
+                continue
+            self.assertIsNotNone(
+                got, f"template {k}: serial has events but batched has none")
+            n_with_events += 1
+            self.assertEqual(ref['num_events'], got['num_events'],
+                             f"template {k}: num_events differ")
+            # Bit-for-bit equality on every per-trigger array.
+            np.testing.assert_array_equal(
+                ref['coinc_idx'], got['coinc_idx'], f"template {k}: coinc_idx")
+            for key in ('rho_coh', 'null', 'rho_coinc', 'reweighted_snr',
+                        'network_chisq'):
+                np.testing.assert_array_equal(
+                    ref[key], got[key], f"template {k}: {key}")
+            for ifo in instruments:
+                np.testing.assert_array_equal(
+                    ref['coinc_idx_det_frame'][ifo],
+                    got['coinc_idx_det_frame'][ifo],
+                    f"template {k}: det_frame {ifo}")
+                np.testing.assert_array_equal(
+                    ref['coherent_ifo_trigs'][ifo],
+                    got['coherent_ifo_trigs'][ifo],
+                    f"template {k}: ifo_trigs {ifo}")
+        # The case must actually exercise surviving triggers, not pass vacuously.
+        self.assertGreater(n_with_events, 0,
+                           "no template produced a surviving network trigger")
+        print(f"  coherent batch parity [{projection}, null_cut={do_null_cut}]: "
+              f"{n_with_events}/{K} templates with events, all bit-identical")
+
+    def test_coinc_indexes_2det_matches_cython(self):
+        """The vectorised 2-detector coincidence (coherent_batch.
+        coinc_indexes_2det) is element-for-element identical to the O(n1*n2)
+        Cython reference (coherent.get_coinc_indexes), including order, value and
+        per-position multiplicity, across empties, duplicate crossings,
+        wraparound and non-zero time delays."""
+        from pycbc.events import coherent as coh
+        from pycbc.events import coherent_batch as cb
+        instruments = ['H1', 'L1']
+        rng = np.random.RandomState(0)
+        for trial in range(300):
+            wrap = {'H1': int(rng.randint(50, 4096)),
+                    'L1': int(rng.randint(50, 4096))}
+            tdi = {'H1': int(rng.randint(0, 40)),
+                   'L1': int(rng.randint(0, 40))}
+            n1 = rng.randint(0, 60)
+            n2 = rng.randint(0, 60)
+            wmax = max(wrap.values())
+            # Indices above each detector's time delay (the window guarantees
+            # this in the driver); allow duplicates after the modulo by sampling
+            # from a small range relative to the wrap.
+            a1 = np.sort(rng.randint(max(tdi.values()) + 1, max(tdi.values())
+                                     + 1 + wmax, size=n1)).astype(np.int32)
+            a2 = np.sort(rng.randint(max(tdi.values()) + 1, max(tdi.values())
+                                     + 1 + wmax, size=n2)).astype(np.int32)
+            idx_dict = {'H1': a1, 'L1': a2}
+            ref = coh.get_coinc_indexes(idx_dict, tdi, 2, wrap)
+            got = cb.coinc_indexes_2det(idx_dict, tdi, wrap, instruments)
+            np.testing.assert_array_equal(
+                np.asarray(ref), np.asarray(got),
+                f"trial {trial}: coinc mismatch (n1={n1}, n2={n2}, "
+                f"wrap={wrap}, tdi={tdi})")
+
+    def test_coherent_batch_matches_serial(self):
+        """Standard projection, with and without the null cut, over several
+        random seeds -- every template's batched result is bit-identical to the
+        serial per-template cascade."""
+        for seed in (1, 2, 3, 7, 11):
+            self._run_case('standard', True, seed)
+            self._run_case('standard', False, seed)
+
+    def test_coherent_batch_matches_serial_circular(self):
+        """Left/right circular projections are also bit-identical."""
+        for seed in (1, 5, 9):
+            self._run_case('left', True, seed)
+            self._run_case('right', True, seed)
+
+
 if __name__ == '__main__':
     suite = unittest.TestSuite()
     loader = unittest.TestLoader()
@@ -550,5 +771,6 @@ if __name__ == '__main__':
     suite.addTest(loader.loadTestsFromTestCase(TestParallelCoarseGen))
     suite.addTest(loader.loadTestsFromTestCase(TestReferenceCutoffNormalization))
     suite.addTest(loader.loadTestsFromTestCase(TestTapFidelity))
+    suite.addTest(loader.loadTestsFromTestCase(TestCoherentBatch))
     results = unittest.TextTestRunner(verbosity=2).run(suite)
     simple_exit(results)

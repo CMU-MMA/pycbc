@@ -940,10 +940,23 @@ class EventManagerCoherent(EventManagerMultiDetBase):
                 f['search/setup_time_fraction'] = \
                    numpy.array([float(self.setup_time) / float(self.run_time)])
 
-    def finalize_template_events(self):
+    def finalize_template_events(self, dedup=True):
         # Check that none of the template events have the same time index as an
         # existing event in events. I.e. don't list the same ifo event multiple
         # times when looping over sky points and time slides.
+        #
+        # ``dedup=False`` skips that cross-check. It is ONLY valid when each
+        # template's events cannot collide with an already-finalized event --
+        # i.e. a directed search with a single sky position and a single time
+        # slide, where every template is finalized exactly once and carries a
+        # unique, monotonically-increasing template_id. There the dedup masks are
+        # always "all new" / "nothing existing", but discovering that still costs
+        # an O(n_existing_events) scan of the whole event list on EVERY template
+        # (numpy.where(self.events['ifo']==i) + the isin calls). On dense banks
+        # with loud data that scan grows into the dominant cost, so the caller
+        # (pycbc_multi_inspiral_fir's batched coherent path) passes dedup=False to
+        # take the bit-identical "all new" shortcut. The default (dedup=True)
+        # preserves the original behaviour for every other caller.
         existing_times = {}
         new_times = {}
         existing_template_id = {}
@@ -952,34 +965,45 @@ class EventManagerCoherent(EventManagerMultiDetBase):
         new_template_event_mask = {}
         existing_template_event_mask = {}
         for i, ifo in enumerate(self.ifos):
-            ifo_events = numpy.where(self.events['ifo'] == i)
-            existing_times[ifo] = self.events['time_index'][ifo_events]
             curr_ev_dict = self.template_event_dict[ifo]
             curr_ev_size = self.template_event_size_dict[ifo]
             new_times[ifo] = curr_ev_dict[:curr_ev_size]['time_index']
-            existing_template_id[ifo] = self.events['template_id'][ifo_events]
             new_template_id[ifo] = curr_ev_dict[:curr_ev_size]['template_id']
-            # This is true for each existing event that has the same time index
-            # and template id as a template trigger.
-            existing_events_mask[ifo] = numpy.argwhere(
-                numpy.logical_and(
-                    numpy.isin(existing_times[ifo], new_times[ifo]),
-                    numpy.isin(existing_template_id[ifo], new_template_id[ifo])
-                                 )).reshape(-1,)
-            # This is true for each template event that has either a new
-            # trigger time or a new template id.
-            new_template_event_mask[ifo] = numpy.argwhere(
-                numpy.logical_or(
-                   ~numpy.isin(new_times[ifo], existing_times[ifo]),
-                   ~numpy.isin(new_template_id[ifo], existing_template_id[ifo])
-                                )).reshape(-1,)
-            # This is true for each template event that has the same time index
-            # and template id as an exisitng event trigger.
-            existing_template_event_mask[ifo] = numpy.argwhere(
-                numpy.logical_and(
-                    numpy.isin(new_times[ifo], existing_times[ifo]),
-                    numpy.isin(new_template_id[ifo], existing_template_id[ifo])
-                                 )).reshape(-1,)
+            if dedup:
+                ifo_events = numpy.where(self.events['ifo'] == i)
+                existing_times[ifo] = self.events['time_index'][ifo_events]
+                existing_template_id[ifo] = \
+                    self.events['template_id'][ifo_events]
+                # This is true for each existing event that has the same time
+                # index and template id as a template trigger.
+                existing_events_mask[ifo] = numpy.argwhere(
+                    numpy.logical_and(
+                        numpy.isin(existing_times[ifo], new_times[ifo]),
+                        numpy.isin(existing_template_id[ifo],
+                                   new_template_id[ifo])
+                                     )).reshape(-1,)
+                # This is true for each template event that has either a new
+                # trigger time or a new template id.
+                new_template_event_mask[ifo] = numpy.argwhere(
+                    numpy.logical_or(
+                       ~numpy.isin(new_times[ifo], existing_times[ifo]),
+                       ~numpy.isin(new_template_id[ifo],
+                                   existing_template_id[ifo])
+                                    )).reshape(-1,)
+                # This is true for each template event that has the same time
+                # index and template id as an exisitng event trigger.
+                existing_template_event_mask[ifo] = numpy.argwhere(
+                    numpy.logical_and(
+                        numpy.isin(new_times[ifo], existing_times[ifo]),
+                        numpy.isin(new_template_id[ifo],
+                                   existing_template_id[ifo])
+                                     )).reshape(-1,)
+            else:
+                # No collision possible -> every template event is new, nothing
+                # matches an existing event. Identical to the masks the dedup
+                # branch would compute, without the O(n_existing) scan.
+                new_template_event_mask[ifo] = numpy.arange(curr_ev_size)
+                existing_template_event_mask[ifo] = numpy.arange(0)
             # Set ids (These show how each trigger in the single ifo trigger
             # list correspond to the network triggers)
             num_events = len(new_template_event_mask[ifo])
@@ -993,10 +1017,11 @@ class EventManagerCoherent(EventManagerMultiDetBase):
             net_ev_dict[:net_ev_size][ifo + '_event_id'][new_template_event_mask[ifo]] = new_event_ids
             # Template events that have been found before get the event id of
             # the first time they were found.
-            net_ev_dict[:net_ev_size][ifo + '_event_id'][
-                  existing_template_event_mask[ifo]] = \
-                self.events[self.events['ifo'] == i][
-                  existing_events_mask[ifo]]['event_id']
+            if dedup:
+                net_ev_dict[:net_ev_size][ifo + '_event_id'][
+                      existing_template_event_mask[ifo]] = \
+                    self.events[self.events['ifo'] == i][
+                      existing_events_mask[ifo]]['event_id']
             self.event_index[ifo] = self.event_index[ifo] + num_events
 
         # Add the network event ids for the events with this template.

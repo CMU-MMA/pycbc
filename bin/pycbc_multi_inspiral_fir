@@ -66,6 +66,7 @@ from pycbc import (
 from pycbc.events import (
     ranking, coherent as coh, threshold_only, EventManagerCoherent
 )
+from pycbc.events import coherent_batch as cohb
 from pycbc.filter.matched_ratio import (
     RatioMatchedFilterControl, coarse_gen_init, coarse_gen_one,
     coarse_reconstruct,
@@ -447,6 +448,21 @@ with ctx:
     # batched pre-pass so the profile attributes GPU time correctly (slower; for
     # profiling only -- leave unset for the throughput run).
     _profile_sync = bool(int(os.environ.get("MIFIR_PROFILE_SYNC", "0")))
+    # Phase-0 fine profiler for the coherent block: MIFIR_COH_PROFILE=1 splits
+    # the per-template coherent statistic into its sub-steps (window filter,
+    # 2-det coincidence, host SNR pull, coincident/coherent/null SNR, the
+    # chisq+newsnr+reweight tail, and the EventManager accumulation), plus the
+    # currently-untimed finalize_template_events, so the dominant sub-term is
+    # visible before batching. Off by default; the _tic/_toc helpers are no-ops
+    # when off (a branch + a 0.0 return), so production is unaffected.
+    _coh_profile = bool(int(os.environ.get("MIFIR_COH_PROFILE", "0")))
+
+    def _tic():
+        return time.time() if _coh_profile else 0.0
+
+    def _toc(key, t0):
+        if _coh_profile:
+            _prof[key] += time.time() - t0
 
     # --- Batch tile sizing (CUDA), auto-tuned to the GPU ------------------
     # The GPU path reconstructs the fine-template SNR series for a TILE of K
@@ -577,6 +593,7 @@ with ctx:
             # ===========================================================
             for slide in range(num_slides):
                 for position_index in range(len(sky_positions)):
+                    _ct = _tic()
                     idx_dict = {
                         ifo: idx[ifo][
                             np.logical_and(
@@ -589,6 +606,8 @@ with ctx:
                         ]
                         for ifo in args.instruments
                     }
+                    _toc('coh_filter', _ct)
+                    _ct = _tic()
                     coinc_idx = coh.get_coinc_indexes(
                         idx_dict, time_delay_idx[slide][position_index],
                         args.nifo_sngl_snr_threshold, wraparound_dict
@@ -599,6 +618,7 @@ with ctx:
                         % wraparound_dict[ifo]
                         for ifo in args.instruments
                     }
+                    _toc('coh_coinc', _ct)
                     if len(coinc_idx) != 0:
                         if not snr_host_ready:
                             # First coincidence for this (fine template,
@@ -608,14 +628,18 @@ with ctx:
                             # (bit-identical), with no further device->host
                             # copies; sub-threshold detectors are still
                             # rescued because the full series is present.
+                            _ct = _tic()
                             for _ifo in args.instruments:
                                 snr_dict[_ifo] = snr_dict[_ifo].numpy()
                             snr_host_ready = True
+                            _toc('coh_hostpull', _ct)
+                        _ct = _tic()
                         (rho_coinc, coinc_idx,
                          coinc_triggers) = coh.coincident_snr(
                             snr_dict, coinc_idx, args.coinc_threshold,
                             time_delay_idx[slide][position_index],
                         )
+                        _toc('coh_coincsnr', _ct)
                     else:
                         coinc_triggers = {}
                     if len(coinc_idx) != 0 and nifo > 1:
@@ -671,13 +695,18 @@ with ctx:
                             rho_coinc = np.where(
                                 max_idx == 0, rho_coinc_l, rho_coinc_r)
                         else:
+                            _ct = _tic()
                             project = coh.get_projection_matrix(
                                 fp, fc, sigma, projection=args.projection)
+                            _toc('coh_proj', _ct)
+                            _ct = _tic()
                             (rho_coh, coinc_idx, coinc_triggers,
                              rho_coinc) = coh.coherent_snr(
                                 coinc_triggers, coinc_idx,
                                 args.coinc_threshold, project, rho_coinc)
+                            _toc('coh_cohsnr', _ct)
                         if len(coinc_idx) != 0:
+                            _ct = _tic()
                             (null, rho_coh, rho_coinc, coinc_idx,
                              coinc_triggers) = coh.null_snr(
                                 rho_coh, rho_coinc,
@@ -686,7 +715,9 @@ with ctx:
                                 null_grad=args.null_grad,
                                 null_step=args.null_step,
                                 snrv=coinc_triggers, index=coinc_idx)
+                            _toc('coh_null', _ct)
                     if len(coinc_idx) != 0:
+                        _ct = _tic()
                         coinc_idx_det_frame = {
                             ifo: (coinc_idx
                                   + time_delay_idx[slide][position_index][ifo])
@@ -728,6 +759,8 @@ with ctx:
                             reweighted_snr = ranking.newsnr(
                                 rho_sngl, network_chisq_dict,
                                 q=args.chisq_index, n=args.chisq_nhigh)
+                        _toc('coh_chisqrw', _ct)
+                        _ct = _tic()
                         for ifo in args.instruments:
                             ifo_out_vals['bank_chisq'] = np.zeros(
                                 num_events, dtype=np.float32)
@@ -774,6 +807,7 @@ with ctx:
                         event_mgr.add_template_events_to_network(
                             network_names,
                             [network_out_vals[n] for n in network_names])
+                        _toc('coh_accum', _ct)
             _prof['coherent'] += time.time() - _t0
 
             # Cluster this fine template's events (per slide).
@@ -788,7 +822,205 @@ with ctx:
                     'time_index', 'reweighted_snr', cluster_window,
                     slide=slide)
             _prof['cluster'] += time.time() - _t0
+        _t0 = time.time()
         event_mgr.finalize_template_events()
+        _prof['finalize'] += time.time() - _t0
+
+    # Conditions under which the batched coherent combine reproduces the
+    # per-template path: the directed 2-detector zero-lag search with a single
+    # sky position and a non-'left+right' projection. (num_slides/positions and
+    # the left+right combine keep the per-template path; injections too, since
+    # the per-trigger injection-window cut is not modelled here.)
+    _coh_batch_ok = (
+        nifo == 2 and num_slides == 1 and len(sky_positions) == 1
+        and args.projection in ('standard', 'left', 'right')
+        and not any(inj_filter_rejector[ifo].enabled
+                    for ifo in args.instruments))
+    # MIFIR_COH_BATCH=0 forces the per-template reference path (for the A/B
+    # parity gate); default on. Only ever active under CUDA, where the batched
+    # SNR pre-pass has populated tile_series/tile_trig.
+    _coh_batch = (on_cuda and _coh_batch_ok
+                  and os.environ.get("MIFIR_COH_BATCH", "1") != "0")
+    if on_cuda:
+        if _coh_batch:
+            logging.info("Coherent combine: BATCHED across the fine-template "
+                         "tile (vectorised; set MIFIR_COH_BATCH=0 for the "
+                         "per-template reference path).")
+        elif _coh_batch_ok:
+            logging.info("Coherent combine: per-template reference path "
+                         "(MIFIR_COH_BATCH=0).")
+        else:
+            logging.info("Coherent combine: per-template path (batching not "
+                         "applicable to this configuration).")
+
+    def process_tile_coherent_batched(a, k_tile, fine_indices, sig_rescales,
+                                      ref_cache, tile_series, tile_trig):
+        """Batched coherent combine for a whole tile of K fine templates.
+
+        Computes the coherent statistic for all K templates in one vectorised
+        pass per segment (pycbc.events.coherent_batch.coherent_tile_segment),
+        then runs the *unchanged* per-template EventManager bookkeeping
+        (new_template -> per-segment add -> per-segment cluster -> finalize) in
+        template order so the on-disk result is identical to the per-template
+        path. Only the (host-latency-bound) statistic math is batched; the
+        bookkeeping control flow mirrors ``process_template`` exactly.
+        Directed 2-detector zero-lag, single sky position (see _coh_batch_ok).
+        """
+        position_index = 0
+        slide0 = 0
+        fp = {ifo: antenna_pattern[ifo][position_index][0]
+              for ifo in args.instruments}
+        fc = {ifo: antenna_pattern[ifo][position_index][1]
+              for ifo in args.instruments}
+
+        # --- One batched coherent pass per segment -----------------------
+        _t0 = time.time()
+        seg_events = {}
+        for s_num in range(n_seg):
+            Ls = (segments[args.instruments[0]][s_num].analyze.stop
+                  - segments[args.instruments[0]][s_num].analyze.start)
+            wrap = {ifo: Ls for ifo in args.instruments}
+            idx_tile = {ifo: [tile_trig[(ki, s_num, ifo)][0]
+                              for ki in range(k_tile)]
+                        for ifo in args.instruments}
+            # Per-template sigma, built EXACTLY as the serial path
+            # (sqrt(coarse_sigmasq * sig_rescale**2)) so the projection matrices
+            # are bit-identical.
+            sigma_k = np.empty((k_tile, nifo), dtype=np.float64)
+            sig_slice = sig_rescales[a:a + k_tile]
+            for ai, ifo in enumerate(args.instruments):
+                sigma_k[:, ai] = np.sqrt(ref_cache[(s_num, ifo)][2]
+                                         * sig_slice ** 2)
+            # Lazy host pull: only templates with a coincidence fetch their SNR
+            # series off the GPU, and each (template, ifo) pulls at most once.
+            _scache = {}
+
+            def get_series(ki, ifo, _s=s_num, _sc=_scache):
+                key = (ki, ifo)
+                v = _sc.get(key)
+                if v is None:
+                    arr = tile_series[(ki, _s, ifo)]
+                    v = arr.numpy() if on_cuda else arr
+                    _sc[key] = v
+                return v
+
+            seg_events[s_num] = cohb.coherent_tile_segment(
+                args.instruments, idx_tile, get_series, sigma_k, fp, fc,
+                time_delay_idx[0][position_index],
+                time_delay_idx[slide0][position_index], wrap,
+                args.nifo_sngl_snr_threshold, args.coinc_threshold,
+                args.projection, args.do_null_cut, args.null_min,
+                args.null_grad, args.null_step, args.chisq_index,
+                args.chisq_nhigh)
+        _prof['coherent'] += time.time() - _t0
+
+        # --- Per-template EventManager bookkeeping (mirrors process_template) -
+        for ki in range(k_tile):
+            j = a + ki
+            global_id = int(fine_indices[j])
+            sig_rescale = float(sig_rescales[j])
+            template_params = bank.table[global_id]
+            sigmasq = {ifo: ref_cache[(0, ifo)][2] * sig_rescale ** 2
+                       for ifo in args.instruments}
+            event_mgr.new_template(tmplt=template_params, sigmasq=sigmasq)
+            if args.cluster_method == "window":
+                cluster_window = int(args.cluster_window * sample_rate)
+            elif args.cluster_method == "template":
+                cluster_window = int(
+                    template_params.chirp_length * sample_rate)
+            # Track whether this template added any event: finalize_template_
+            # events is a full O(n_existing_events) scan of the global event list
+            # every call, and for a template that added nothing it is a provable
+            # no-op (no events to move, no event ids to assign, indices
+            # unchanged). The vast majority of fine templates have no coincidence,
+            # so skipping that scan for them removes what would otherwise grow
+            # into the dominant term at full-shard scale -- bit-identical to the
+            # per-template path, which calls finalize unconditionally.
+            template_has_events = False
+            for s_num in range(n_seg):
+                stilde = {ifo: segments[ifo][s_num]
+                          for ifo in args.instruments}
+                analyse_segment = True
+                for ifo in args.instruments:
+                    if not inj_filter_rejector[ifo].template_segment_checker(
+                            bank, global_id, stilde[ifo]):
+                        analyse_segment = False
+                if not analyse_segment:
+                    continue
+                # Same early-out as the serial path: a segment with no
+                # single-detector trigger is skipped (no events, no cluster).
+                if not any(len(tile_trig[(ki, s_num, ifo)][0])
+                           for ifo in args.instruments):
+                    continue
+                _t0 = time.time()
+                ev = seg_events[s_num][ki]
+                if ev is not None:
+                    template_has_events = True
+                    num_events = ev['num_events']
+                    coinc_idx = ev['coinc_idx']
+                    coinc_idx_det_frame = ev['coinc_idx_det_frame']
+                    coherent_ifo_trigs = ev['coherent_ifo_trigs']
+                    for ifo in args.instruments:
+                        ifo_out_vals['bank_chisq'] = np.zeros(
+                            num_events, dtype=np.float32)
+                        ifo_out_vals['bank_chisq_dof'] = np.ones(
+                            num_events, dtype=np.int32)
+                        ifo_out_vals['auto_chisq'] = np.zeros(
+                            num_events, dtype=np.float32)
+                        ifo_out_vals['auto_chisq_dof'] = np.ones(
+                            num_events, dtype=np.int32)
+                        ifo_out_vals['chisq'] = np.zeros(
+                            num_events, dtype=np.float32)
+                        ifo_out_vals['chisq_dof'] = np.ones(
+                            num_events, dtype=np.int32)
+                        ifo_out_vals['time_index'] = (
+                            coinc_idx_det_frame[ifo]
+                            + stilde[ifo].cumulative_index)
+                        ifo_out_vals['snr'] = coherent_ifo_trigs[ifo]
+                        ifo_out_vals['ifo'] = [
+                            event_mgr.ifo_dict[ifo]] * num_events
+                        ifo_out_vals['slide_id'] = [slide0] * num_events
+                        event_mgr.add_template_events_to_ifo(
+                            ifo, ifo_names,
+                            [ifo_out_vals[n] for n in ifo_names])
+                    network_out_vals['coherent_snr'] = ev['rho_coh']
+                    network_out_vals['null_snr'] = ev['null']
+                    network_out_vals['reweighted_snr'] = ev['reweighted_snr']
+                    network_out_vals['my_network_chisq'] = ev['network_chisq']
+                    network_out_vals['time_index'] = (
+                        coinc_idx
+                        + stilde[args.instruments[0]].cumulative_index)
+                    network_out_vals['nifo'] = [nifo] * num_events
+                    network_out_vals['dec'] = [
+                        sky_positions.decs[position_index]] * num_events
+                    network_out_vals['ra'] = [
+                        sky_positions.ras[position_index]] * num_events
+                    network_out_vals['slide_id'] = [slide0] * num_events
+                    event_mgr.add_template_events_to_network(
+                        network_names,
+                        [network_out_vals[n] for n in network_names])
+                # Accumulation is part of the coherent combine: count it in
+                # 'coherent' (so the total matches the wall, as in the
+                # per-template reference where the add is inside the coherent
+                # timer) AND in the 'coh_accum' sub-measure (excluded from total).
+                _dt = time.time() - _t0
+                _prof['coh_accum'] += _dt
+                _prof['coherent'] += _dt
+                _t0 = time.time()
+                for slide in range(num_slides):
+                    event_mgr.cluster_template_network_events(
+                        'time_index', 'reweighted_snr', cluster_window,
+                        slide=slide)
+                _prof['cluster'] += time.time() - _t0
+            if template_has_events:
+                _t0 = time.time()
+                # dedup=False: this is the directed single-slide/single-position
+                # search, so a template's events can never collide with an
+                # already-finalized event -- skip finalize's O(n_existing) scan
+                # (bit-identical; see EventManagerCoherent.finalize_template_
+                # events). That scan was 81% of the per-shard wall on loud data.
+                event_mgr.finalize_template_events(dedup=False)
+                _prof['finalize'] += time.time() - _t0
 
     # === Per-shard filtering loop ========================================
     # The conditioned data + PSD set up above are shard-independent (they depend
@@ -870,7 +1102,12 @@ with ctx:
         # per-template threshold, the coherent stage, and clustering.
         _prof = {'coarse_gen': 0.0, 'ref_setup': 0.0, 'batch_snr': 0.0,
                  'threshold': 0.0, 'thr_call': 0.0, 'thr_decode': 0.0,
-                 'coherent': 0.0, 'cluster': 0.0}
+                 'coherent': 0.0, 'cluster': 0.0, 'finalize': 0.0,
+                 # Coherent sub-steps (MIFIR_COH_PROFILE=1; sub-components of
+                 # 'coherent', excluded from the percentage total).
+                 'coh_filter': 0.0, 'coh_coinc': 0.0, 'coh_hostpull': 0.0,
+                 'coh_coincsnr': 0.0, 'coh_proj': 0.0, 'coh_cohsnr': 0.0,
+                 'coh_null': 0.0, 'coh_chisqrw': 0.0, 'coh_accum': 0.0}
 
         # --- Parallel coarse-template generation (Phase 2) ---------------
         # The CPU coarse generation is offloaded to a worker Pool
@@ -1019,6 +1256,14 @@ with ctx:
                             _prof['thr_decode'] += time.time() - _td
                     _prof['threshold'] += time.time() - _t0
 
+                if _coh_batch:
+                    # Batched coherent combine for the whole tile (vectorised
+                    # math, per-template bookkeeping). Default CUDA path.
+                    process_tile_coherent_batched(
+                        a, k_tile, fine_indices, sig_rescales, ref_cache,
+                        tile_series, tile_trig)
+                    continue
+
                 for ki in range(k_tile):
                     j = a + ki
                     global_id = int(fine_indices[j])
@@ -1053,7 +1298,10 @@ with ctx:
                      shard_idx + 1, n_shards)
         # thr_call/thr_decode are sub-components of threshold -> exclude from the
         # total so the percentages sum to ~100%.
-        _subkeys = ('thr_call', 'thr_decode')
+        _subkeys = ('thr_call', 'thr_decode',
+                    'coh_filter', 'coh_coinc', 'coh_hostpull', 'coh_coincsnr',
+                    'coh_proj', 'coh_cohsnr', 'coh_null', 'coh_chisqrw',
+                    'coh_accum')
         _tot = sum(v for k, v in _prof.items() if k not in _subkeys) or 1.0
         logging.info("PROFILE wall (s): " + ", ".join(
             "%s=%.1f(%.0f%%)" % (k, v, 100 * v / _tot)
