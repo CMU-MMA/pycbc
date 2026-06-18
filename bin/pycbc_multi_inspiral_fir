@@ -961,6 +961,7 @@ with ctx:
                     coinc_idx_det_frame = ev['coinc_idx_det_frame']
                     coherent_ifo_trigs = ev['coherent_ifo_trigs']
                     for ifo in args.instruments:
+                        _ta = _tic()
                         ifo_out_vals['bank_chisq'] = np.zeros(
                             num_events, dtype=np.float32)
                         ifo_out_vals['bank_chisq_dof'] = np.ones(
@@ -980,9 +981,13 @@ with ctx:
                         ifo_out_vals['ifo'] = [
                             event_mgr.ifo_dict[ifo]] * num_events
                         ifo_out_vals['slide_id'] = [slide0] * num_events
+                        _toc('acc_build', _ta)
+                        _ta = _tic()
                         event_mgr.add_template_events_to_ifo(
                             ifo, ifo_names,
                             [ifo_out_vals[n] for n in ifo_names])
+                        _toc('acc_ifo', _ta)
+                    _ta = _tic()
                     network_out_vals['coherent_snr'] = ev['rho_coh']
                     network_out_vals['null_snr'] = ev['null']
                     network_out_vals['reweighted_snr'] = ev['reweighted_snr']
@@ -996,9 +1001,12 @@ with ctx:
                     network_out_vals['ra'] = [
                         sky_positions.ras[position_index]] * num_events
                     network_out_vals['slide_id'] = [slide0] * num_events
+                    _toc('acc_build', _ta)
+                    _ta = _tic()
                     event_mgr.add_template_events_to_network(
                         network_names,
                         [network_out_vals[n] for n in network_names])
+                    _toc('acc_net', _ta)
                 # Accumulation is part of the coherent combine: count it in
                 # 'coherent' (so the total matches the wall, as in the
                 # per-template reference where the add is inside the coherent
@@ -1107,7 +1115,10 @@ with ctx:
                  # 'coherent', excluded from the percentage total).
                  'coh_filter': 0.0, 'coh_coinc': 0.0, 'coh_hostpull': 0.0,
                  'coh_coincsnr': 0.0, 'coh_proj': 0.0, 'coh_cohsnr': 0.0,
-                 'coh_null': 0.0, 'coh_chisqrw': 0.0, 'coh_accum': 0.0}
+                 'coh_null': 0.0, 'coh_chisqrw': 0.0, 'coh_accum': 0.0,
+                 # coh_accum sub-split (batched path): output-dict build vs the
+                 # per-ifo add vs the network add.
+                 'acc_build': 0.0, 'acc_ifo': 0.0, 'acc_net': 0.0}
 
         # --- Parallel coarse-template generation (Phase 2) ---------------
         # The CPU coarse generation is offloaded to a worker Pool
@@ -1301,7 +1312,7 @@ with ctx:
         _subkeys = ('thr_call', 'thr_decode',
                     'coh_filter', 'coh_coinc', 'coh_hostpull', 'coh_coincsnr',
                     'coh_proj', 'coh_cohsnr', 'coh_null', 'coh_chisqrw',
-                    'coh_accum')
+                    'coh_accum', 'acc_build', 'acc_ifo', 'acc_net')
         _tot = sum(v for k, v in _prof.items() if k not in _subkeys) or 1.0
         logging.info("PROFILE wall (s): " + ", ".join(
             "%s=%.1f(%.0f%%)" % (k, v, 100 * v / _tot)
