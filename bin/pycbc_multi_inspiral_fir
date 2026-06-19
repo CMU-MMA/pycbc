@@ -928,15 +928,16 @@ with ctx:
             elif args.cluster_method == "template":
                 cluster_window = int(
                     template_params.chirp_length * sample_rate)
-            # Track whether this template added any event: finalize_template_
-            # events is a full O(n_existing_events) scan of the global event list
-            # every call, and for a template that added nothing it is a provable
-            # no-op (no events to move, no event ids to assign, indices
-            # unchanged). The vast majority of fine templates have no coincidence,
-            # so skipping that scan for them removes what would otherwise grow
-            # into the dominant term at full-shard scale -- bit-identical to the
-            # per-template path, which calls finalize unconditionally.
-            template_has_events = False
+            # Cumulatively FindChirp-cluster this template's events across
+            # segments in numpy and add ONLY the survivors. The EventManager
+            # would otherwise build structured records for every coincident
+            # trigger and then cluster ~97% of them away -- the dominant cost on
+            # loud data. accumulate_and_cluster reproduces its exact per-segment
+            # cumulative clustering (bit-identical; cluster-once or per-segment-
+            # independent clustering do NOT match -- FindChirp is path-dependent),
+            # so we add the survivors once and skip the EventManager cluster.
+            cum = None
+            _t0 = time.time()
             for s_num in range(n_seg):
                 stilde = {ifo: segments[ifo][s_num]
                           for ifo in args.instruments}
@@ -952,81 +953,83 @@ with ctx:
                 if not any(len(tile_trig[(ki, s_num, ifo)][0])
                            for ifo in args.instruments):
                     continue
-                _t0 = time.time()
                 ev = seg_events[s_num][ki]
-                if ev is not None:
-                    template_has_events = True
-                    num_events = ev['num_events']
-                    coinc_idx = ev['coinc_idx']
-                    coinc_idx_det_frame = ev['coinc_idx_det_frame']
-                    coherent_ifo_trigs = ev['coherent_ifo_trigs']
-                    for ifo in args.instruments:
-                        _ta = _tic()
-                        ifo_out_vals['bank_chisq'] = np.zeros(
-                            num_events, dtype=np.float32)
-                        ifo_out_vals['bank_chisq_dof'] = np.ones(
-                            num_events, dtype=np.int32)
-                        ifo_out_vals['auto_chisq'] = np.zeros(
-                            num_events, dtype=np.float32)
-                        ifo_out_vals['auto_chisq_dof'] = np.ones(
-                            num_events, dtype=np.int32)
-                        ifo_out_vals['chisq'] = np.zeros(
-                            num_events, dtype=np.float32)
-                        ifo_out_vals['chisq_dof'] = np.ones(
-                            num_events, dtype=np.int32)
-                        ifo_out_vals['time_index'] = (
-                            coinc_idx_det_frame[ifo]
-                            + stilde[ifo].cumulative_index)
-                        ifo_out_vals['snr'] = coherent_ifo_trigs[ifo]
-                        ifo_out_vals['ifo'] = [
-                            event_mgr.ifo_dict[ifo]] * num_events
-                        ifo_out_vals['slide_id'] = [slide0] * num_events
-                        _toc('acc_build', _ta)
-                        _ta = _tic()
-                        event_mgr.add_template_events_to_ifo(
-                            ifo, ifo_names,
-                            [ifo_out_vals[n] for n in ifo_names])
-                        _toc('acc_ifo', _ta)
+                if ev is None:
+                    continue
+                # Per-segment events in their EventManager-stored form: absolute
+                # time indices (network = ifo0 frame), reweighted_snr cast to the
+                # stored float32 so the clustering rank matches bit-for-bit.
+                seg = {
+                    'net_time': ev['coinc_idx']
+                    + stilde[args.instruments[0]].cumulative_index,
+                    'rew': ev['reweighted_snr'].astype(np.float32),
+                    'rho_coh': ev['rho_coh'], 'null': ev['null'],
+                    'net_chisq': ev['network_chisq'],
+                    'ifo_time': {ifo: ev['coinc_idx_det_frame'][ifo]
+                                 + stilde[ifo].cumulative_index
+                                 for ifo in args.instruments},
+                    'ifo_snr': {ifo: ev['coherent_ifo_trigs'][ifo]
+                                for ifo in args.instruments},
+                }
+                cum = cohb.accumulate_and_cluster(
+                    cum, seg, cluster_window, args.instruments)
+            _prof['cluster'] += time.time() - _t0
+
+            # Add the cumulative-cluster survivors in one add per ifo + one
+            # network add (vs one per (segment, surviving trigger) before).
+            if cum is not None and len(cum['net_time']):
+                _t0 = time.time()
+                num_events = len(cum['net_time'])
+                for ifo in args.instruments:
                     _ta = _tic()
-                    network_out_vals['coherent_snr'] = ev['rho_coh']
-                    network_out_vals['null_snr'] = ev['null']
-                    network_out_vals['reweighted_snr'] = ev['reweighted_snr']
-                    network_out_vals['my_network_chisq'] = ev['network_chisq']
-                    network_out_vals['time_index'] = (
-                        coinc_idx
-                        + stilde[args.instruments[0]].cumulative_index)
-                    network_out_vals['nifo'] = [nifo] * num_events
-                    network_out_vals['dec'] = [
-                        sky_positions.decs[position_index]] * num_events
-                    network_out_vals['ra'] = [
-                        sky_positions.ras[position_index]] * num_events
-                    network_out_vals['slide_id'] = [slide0] * num_events
+                    ifo_out_vals['bank_chisq'] = np.zeros(
+                        num_events, dtype=np.float32)
+                    ifo_out_vals['bank_chisq_dof'] = np.ones(
+                        num_events, dtype=np.int32)
+                    ifo_out_vals['auto_chisq'] = np.zeros(
+                        num_events, dtype=np.float32)
+                    ifo_out_vals['auto_chisq_dof'] = np.ones(
+                        num_events, dtype=np.int32)
+                    ifo_out_vals['chisq'] = np.zeros(
+                        num_events, dtype=np.float32)
+                    ifo_out_vals['chisq_dof'] = np.ones(
+                        num_events, dtype=np.int32)
+                    ifo_out_vals['time_index'] = cum['ifo_time'][ifo]
+                    ifo_out_vals['snr'] = cum['ifo_snr'][ifo]
+                    ifo_out_vals['ifo'] = [
+                        event_mgr.ifo_dict[ifo]] * num_events
+                    ifo_out_vals['slide_id'] = [slide0] * num_events
                     _toc('acc_build', _ta)
                     _ta = _tic()
-                    event_mgr.add_template_events_to_network(
-                        network_names,
-                        [network_out_vals[n] for n in network_names])
-                    _toc('acc_net', _ta)
-                # Accumulation is part of the coherent combine: count it in
-                # 'coherent' (so the total matches the wall, as in the
-                # per-template reference where the add is inside the coherent
-                # timer) AND in the 'coh_accum' sub-measure (excluded from total).
+                    event_mgr.add_template_events_to_ifo(
+                        ifo, ifo_names,
+                        [ifo_out_vals[n] for n in ifo_names])
+                    _toc('acc_ifo', _ta)
+                _ta = _tic()
+                network_out_vals['coherent_snr'] = cum['rho_coh']
+                network_out_vals['null_snr'] = cum['null']
+                network_out_vals['reweighted_snr'] = cum['rew']
+                network_out_vals['my_network_chisq'] = cum['net_chisq']
+                network_out_vals['time_index'] = cum['net_time']
+                network_out_vals['nifo'] = [nifo] * num_events
+                network_out_vals['dec'] = [
+                    sky_positions.decs[position_index]] * num_events
+                network_out_vals['ra'] = [
+                    sky_positions.ras[position_index]] * num_events
+                network_out_vals['slide_id'] = [slide0] * num_events
+                _toc('acc_build', _ta)
+                _ta = _tic()
+                event_mgr.add_template_events_to_network(
+                    network_names,
+                    [network_out_vals[n] for n in network_names])
+                _toc('acc_net', _ta)
                 _dt = time.time() - _t0
                 _prof['coh_accum'] += _dt
                 _prof['coherent'] += _dt
+                # dedup=False: directed single-slide/single-position search, so a
+                # template's events can never collide with an already-finalized
+                # event -- skip finalize's O(n_existing) scan (bit-identical).
                 _t0 = time.time()
-                for slide in range(num_slides):
-                    event_mgr.cluster_template_network_events(
-                        'time_index', 'reweighted_snr', cluster_window,
-                        slide=slide)
-                _prof['cluster'] += time.time() - _t0
-            if template_has_events:
-                _t0 = time.time()
-                # dedup=False: this is the directed single-slide/single-position
-                # search, so a template's events can never collide with an
-                # already-finalized event -- skip finalize's O(n_existing) scan
-                # (bit-identical; see EventManagerCoherent.finalize_template_
-                # events). That scan was 81% of the per-shard wall on loud data.
                 event_mgr.finalize_template_events(dedup=False)
                 _prof['finalize'] += time.time() - _t0
 

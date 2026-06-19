@@ -42,6 +42,81 @@ import numpy as np
 
 from . import coherent as coh
 from . import ranking
+from .eventmgr import findchirp_cluster_over_window
+
+
+def accumulate_and_cluster(cum, seg, cluster_window, instruments):
+    """Cumulatively accumulate a template's per-segment events and FindChirp-
+    cluster them, EXACTLY replicating ``EventManagerCoherent``'s per-segment
+    clustering so only the survivors ever reach the EventManager add.
+
+    On loud data the EventManager accumulates every coincident trigger into
+    structured records and only then clusters ~97% of them away -- the dominant
+    cost. The EventManager clusters *cumulatively* (after each segment's add),
+    and that is path-dependent: clustering segments independently, or clustering
+    them all at once, both give a different trigger set (FindChirp is a forward
+    greedy scan, not associative). So this reproduces the exact cumulative
+    sequence -- append this segment, then re-cluster the running set -- which is
+    bit-identical by construction. The driver then adds only the final survivors
+    and does NOT call the EventManager cluster again.
+
+    Bit-identicality details, matched to ``cluster_template_network_events``:
+    the cluster ranks on the network ``reweighted_snr`` cast to ``float32`` (the
+    EventManager clusters the *stored* float32 column, so a float64 rank could
+    resolve a near-tie differently) over the network ``time_index``; the survivor
+    order is the time-sorted order the EventManager leaves behind.
+
+    Parameters
+    ----------
+    cum : dict or None
+        Running survivor set (None before the first segment). Keys: ``net_time``
+        (int network time index), ``rew`` (float32 reweighted_snr), ``rho_coh``,
+        ``null``, ``net_chisq``, ``ifo_time`` (dict), ``ifo_snr`` (dict).
+    seg : dict
+        This segment's events, same keys as ``cum``.
+    cluster_window : int
+        Clustering window in samples; ``<= 0`` disables clustering (accumulate
+        only), matching the EventManager.
+    instruments : list[str]
+
+    Returns
+    -------
+    dict
+        The updated (clustered) running survivor set.
+    """
+    if cum is None:
+        cum = seg
+    else:
+        cum = {
+            'net_time': np.concatenate([cum['net_time'], seg['net_time']]),
+            'rew': np.concatenate([cum['rew'], seg['rew']]),
+            'rho_coh': np.concatenate([cum['rho_coh'], seg['rho_coh']]),
+            'null': np.concatenate([cum['null'], seg['null']]),
+            'net_chisq': np.concatenate([cum['net_chisq'], seg['net_chisq']]),
+            'ifo_time': {ifo: np.concatenate([cum['ifo_time'][ifo],
+                                              seg['ifo_time'][ifo]])
+                         for ifo in instruments},
+            'ifo_snr': {ifo: np.concatenate([cum['ifo_snr'][ifo],
+                                             seg['ifo_snr'][ifo]])
+                        for ifo in instruments},
+        }
+    if cluster_window > 0:
+        ts = cum['net_time'].argsort()
+        keep = findchirp_cluster_over_window(
+            cum['net_time'][ts], cum['rew'][ts], cluster_window)
+        surv = ts[keep]
+        cum = {
+            'net_time': cum['net_time'][surv],
+            'rew': cum['rew'][surv],
+            'rho_coh': cum['rho_coh'][surv],
+            'null': cum['null'][surv],
+            'net_chisq': cum['net_chisq'][surv],
+            'ifo_time': {ifo: cum['ifo_time'][ifo][surv]
+                         for ifo in instruments},
+            'ifo_snr': {ifo: cum['ifo_snr'][ifo][surv]
+                        for ifo in instruments},
+        }
+    return cum
 
 
 def coinc_indexes_2det(idx_dict, time_delay_idx, wraparound, instruments):
