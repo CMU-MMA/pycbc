@@ -841,11 +841,19 @@ with ctx:
     # SNR pre-pass has populated tile_series/tile_trig.
     _coh_batch = (on_cuda and _coh_batch_ok
                   and os.environ.get("MIFIR_COH_BATCH", "1") != "0")
+    # On-device coherent math: gather the coincident-trigger SNRs and compute
+    # the coincident/coherent SNR (the memory-bound bilinear) in one CUDA kernel
+    # instead of on the host. 'standard' projection only; ~1e-5 vs the host path
+    # (float32 GPU math). MIFIR_COH_GPU=0 falls back to the host coherent math
+    # (still batched) for the A/B comparison.
+    _coh_gpu = (_coh_batch and args.projection == 'standard'
+                and os.environ.get("MIFIR_COH_GPU", "1") != "0")
     if on_cuda:
         if _coh_batch:
             logging.info("Coherent combine: BATCHED across the fine-template "
                          "tile (vectorised; set MIFIR_COH_BATCH=0 for the "
-                         "per-template reference path).")
+                         "per-template reference path). On-device math: %s.",
+                         "ON" if _coh_gpu else "off (host)")
         elif _coh_batch_ok:
             logging.info("Coherent combine: per-template reference path "
                          "(MIFIR_COH_BATCH=0).")
@@ -904,6 +912,14 @@ with ctx:
                     _sc[key] = v
                 return v
 
+            # On-device coherent math: hand the kernel the contiguous tile SNR
+            # pools (out_pool rows are K*Ls contiguous, so the global gather
+            # index is tlab*Ls + det_frame).
+            if _coh_gpu:
+                dpools = {ifo: out_pool[(s_num, ifo)].data
+                          for ifo in args.instruments}
+            else:
+                dpools = None
             seg_events[s_num] = cohb.coherent_tile_segment(
                 args.instruments, idx_tile, get_series, sigma_k, fp, fc,
                 time_delay_idx[0][position_index],
@@ -911,7 +927,7 @@ with ctx:
                 args.nifo_sngl_snr_threshold, args.coinc_threshold,
                 args.projection, args.do_null_cut, args.null_min,
                 args.null_grad, args.null_step, args.chisq_index,
-                args.chisq_nhigh)
+                args.chisq_nhigh, device_pools=dpools, pool_len=Ls)
         _prof['coherent'] += time.time() - _t0
 
         # --- Per-template EventManager bookkeeping (mirrors process_template) -
@@ -1329,6 +1345,12 @@ with ctx:
                         for k, v in _tc.threshold_only_prof.items()))
             except Exception:
                 pass
+        # coherent_tile_segment sub-step split (MIFIR_COH_PROFILE=1): which part
+        # of the batched coherent math dominates -- the host SNR pull, the gather,
+        # the per-block bilinear, etc.
+        if cohb.PROF:
+            logging.info("coherent_tile_segment internals (s): " + ", ".join(
+                "%s=%.1f" % (k, v) for k, v in sorted(cohb.PROF.items())))
 
         # Write this shard's triggers. Write to a temp file first, then rename
         # into place, so a timeout mid-write never leaves a partial file that

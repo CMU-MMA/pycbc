@@ -38,11 +38,124 @@ The per-template event bookkeeping (``new_template`` / per-template clustering /
 ``finalize_template_events``) keeps its per-template semantics in the driver; only
 the statistic math is batched here.
 """
+import os
+import time
+
 import numpy as np
 
 from . import coherent as coh
 from . import ranking
 from .eventmgr import findchirp_cluster_over_window
+
+# Env-gated sub-step profiler for coherent_tile_segment (MIFIR_COH_PROFILE=1).
+# Accumulates into PROF; the driver logs it per shard. No-op (one branch) when
+# off, so production is unaffected.
+_CB_PROFILE = os.environ.get("MIFIR_COH_PROFILE", "0") != "0"
+PROF = {}
+
+
+def _cbtic():
+    return time.time() if _CB_PROFILE else 0.0
+
+
+def _cbtoc(key, t0):
+    if _CB_PROFILE:
+        PROF[key] = PROF.get(key, 0.0) + (time.time() - t0)
+
+
+_coh_math_kernel_cache = {}
+
+
+def _get_coh_math_kernel():
+    """PyCUDA ElementwiseKernel: gather + coincident-SNR + coherent bilinear in
+    one device pass (2-detector, 'standard' real projection).
+
+    For each flat coincident trigger i it gathers the two detectors' SNR from the
+    contiguous tile SNR pools (``pool0``/``pool1`` hold all K templates' rows, so
+    the global index is ``tlab*L + det_frame``), then computes
+
+        rho_coinc = |s0|^2 + |s1|^2 -> sqrt
+        rho_coh   = |sqrt( conj(s)^T P s )|   with P = proj[tlab[i]] (a 2x2 real
+                    matrix, row-major P00,P01,P10,P11), reproducing
+                    coherent.coherent_snr's np.inner contraction.
+
+    This is the memory-bound O(n_coinc) core (the bilinear + |.|^2 over tens of
+    millions of triggers) that dominated the host coherent math; on the device it
+    is a single fused pass. float32 throughout, so it agrees with the float64
+    host path to ~1e-5 (well inside Gate A and the existing FIR-CUDA-vs-CPU
+    1.79e-5%); the cheap null/newsnr/reweight + the threshold cuts + the scatter
+    stay on the host. ``out_s0``/``out_s1`` return the gathered SNRs (the network
+    per-detector trigger SNRs) so no second gather is needed.
+    """
+    import pycbc.scheme
+    from pycuda.elementwise import ElementwiseKernel
+    key = id(pycbc.scheme.mgr.state)
+    krnl = _coh_math_kernel_cache.get(key)
+    if krnl is None:
+        krnl = ElementwiseKernel(
+            "pycuda::complex<float> *pool0, pycuda::complex<float> *pool1, "
+            "int *gidx0, int *gidx1, float *proj, int *tlab, "
+            "float *rho_coinc, float *rho_coh, "
+            "pycuda::complex<float> *out_s0, pycuda::complex<float> *out_s1",
+            "pycuda::complex<float> s0 = pool0[gidx0[i]]; "
+            "pycuda::complex<float> s1 = pool1[gidx1[i]]; "
+            "float s0r = s0.real(), s0i = s0.imag(); "
+            "float s1r = s1.real(), s1i = s1.imag(); "
+            "rho_coinc[i] = sqrtf(s0r*s0r + s0i*s0i + s1r*s1r + s1i*s1i); "
+            "int b = tlab[i] * 4; "
+            "float P00 = proj[b], P01 = proj[b+1], "
+            "P10 = proj[b+2], P11 = proj[b+3]; "
+            # snr_proj = conj(s)^T . P  (conj(s0) = (s0r, -s0i))
+            "float sp0r = s0r*P00 + s1r*P01, sp0i = -s0i*P00 - s1i*P01; "
+            "float sp1r = s0r*P10 + s1r*P11, sp1i = -s0i*P10 - s1i*P11; "
+            # rho_coh2 = snr_proj . s ; rho_coh = |sqrt(rho_coh2)| = |rho2|^0.5
+            "float r2r = sp0r*s0r - sp0i*s0i + sp1r*s1r - sp1i*s1i; "
+            "float r2i = sp0r*s0i + sp0i*s0r + sp1r*s1i + sp1i*s1r; "
+            "rho_coh[i] = sqrtf(sqrtf(r2r*r2r + r2i*r2i)); "
+            "out_s0[i] = s0; out_s1[i] = s1;",
+            "coh_gather_bilinear")
+        _coh_math_kernel_cache[key] = krnl
+    return krnl
+
+
+def coherent_math_gpu(pool0, pool1, gidx0, gidx1, proj_flat, tlab):
+    """Run the fused gather + coincident/coherent-SNR kernel on the device.
+
+    Parameters
+    ----------
+    pool0, pool1 : pycuda GPUArray
+        The two detectors' tile SNR pools (out_pool, complex64, K*L contiguous).
+    gidx0, gidx1 : np.ndarray (int32)
+        Global gather indices into pool0/pool1 (``tlab*L + det_frame``).
+    proj_flat : np.ndarray (float32)
+        Per-template projection matrices, shape (K, 4) row-major, flattened.
+    tlab : np.ndarray (int32)
+        Template id per flat trigger.
+
+    Returns
+    -------
+    (s0, s1, rho_coinc, rho_coh) : host numpy arrays
+        s0/s1 complex64 (the gathered per-detector SNRs); rho_coinc/rho_coh
+        float32.
+    """
+    import pycuda.gpuarray as gpuarray
+    n = gidx0.size
+    g0 = gpuarray.to_gpu(np.ascontiguousarray(gidx0, dtype=np.int32))
+    g1 = gpuarray.to_gpu(np.ascontiguousarray(gidx1, dtype=np.int32))
+    pj = gpuarray.to_gpu(np.ascontiguousarray(proj_flat, dtype=np.float32))
+    tl = gpuarray.to_gpu(np.ascontiguousarray(tlab, dtype=np.int32))
+    rho_coinc = gpuarray.empty(n, dtype=np.float32)
+    rho_coh = gpuarray.empty(n, dtype=np.float32)
+    out_s0 = gpuarray.empty(n, dtype=np.complex64)
+    out_s1 = gpuarray.empty(n, dtype=np.complex64)
+    # range=slice(0, n): the kernel iterates over the n coincident triggers, NOT
+    # over the (much larger, K*L) SNR pools that appear first in the arg list --
+    # ElementwiseKernel would otherwise size the launch from pool0 and read the
+    # n-length index/output arrays out of bounds.
+    _get_coh_math_kernel()(pool0, pool1, g0, g1, pj, tl,
+                           rho_coinc, rho_coh, out_s0, out_s1,
+                           range=slice(0, n, 1))
+    return (out_s0.get(), out_s1.get(), rho_coinc.get(), rho_coh.get())
 
 
 def accumulate_and_cluster(cum, seg, cluster_window, instruments):
@@ -308,7 +421,7 @@ def coherent_tile_segment(
         time_delay_idx_window, time_delay_idx_slide, wraparound,
         nifo_sngl_snr_threshold, coinc_threshold, projection,
         do_null_cut, null_min, null_grad, null_step,
-        chisq_index, chisq_nhigh):
+        chisq_index, chisq_nhigh, device_pools=None, pool_len=None):
     """Batched coherent combine for one (segment, slide, sky position) over a
     tile of K fine templates. Two-detector network only (the production directed
     search); raises for nifo != 2 so the caller falls back to the per-template
@@ -372,6 +485,7 @@ def coherent_tile_segment(
     # are per template), then the 2-detector coincidence (cheap Cython). The
     # output coinc_idx[k] is in geocentric time, ordered exactly as the serial
     # path produces it.
+    _tc = _cbtic()
     coinc_idx_k = [None] * K
     n_coinc = np.zeros(K, dtype=np.intp)
     for k in range(K):
@@ -385,6 +499,7 @@ def coherent_tile_segment(
             idx_dict, time_delay_idx_slide, wraparound, instruments)
         coinc_idx_k[k] = ci
         n_coinc[k] = len(ci)
+    _cbtoc('cb_coinc', _tc)
 
     if n_coinc.sum() == 0:
         return [None] * K
@@ -402,55 +517,109 @@ def coherent_tile_segment(
     for ifo in instruments:
         det_frame_flat[ifo] = (
             (coinc_idx_flat + time_delay_idx_slide[ifo]) % wraparound[ifo])
-    # Pull each coincident template's SNR series to the host once (both
-    # detectors) and gather the coincident-trigger values.
-    for k in range(K):
-        m = n_coinc[k]
-        if not m:
-            continue
-        s0, s1 = blk[k], blk[k + 1]
-        for a, ifo in enumerate(instruments):
-            series = get_series(k, ifo)
-            snr_flat[a, s0:s1] = series[det_frame_flat[ifo][s0:s1]]
+    if device_pools is not None and projection == 'standard':
+        # --- GPU path: fused gather + coincident/coherent SNR on device ----
+        # The memory-bound bilinear + |.|^2 over the coincident triggers (the
+        # host coherent math's dominant cost) run in one device kernel; only the
+        # cheap null + the threshold cuts + the scatter stay on the host. float32
+        # there -> ~1e-5 vs the host path (Gate A spec; matches the existing
+        # FIR-CUDA-vs-CPU agreement). The whole coincident/coherent/null cut
+        # cascade collapses to one AND mask because every scalar is computed for
+        # all triggers up front -- equivalent to the serial cascade (a trigger
+        # survives iff rho_coinc>thr AND rho_coh>thr AND it passes the null cut).
+        _ts = _cbtic()
+        i0, i1 = instruments[0], instruments[1]
+        gidx0 = (tlab * pool_len + det_frame_flat[i0]).astype(np.int32)
+        gidx1 = (tlab * pool_len + det_frame_flat[i1]).astype(np.int32)
+        proj_flat = build_projection_matrices(
+            f_plus, f_cross, sigma_k, instruments,
+            projection='standard').reshape(K, 4)
+        s0h, s1h, rho_coinc, rho_coh = coherent_math_gpu(
+            device_pools[i0], device_pools[i1], gidx0, gidx1, proj_flat, tlab)
+        snr_flat[0] = s0h
+        snr_flat[1] = s1h
+        _cbtoc('cb_gpu_math', _ts)
+        _ts = _cbtic()
+        null2 = rho_coinc ** 2 - rho_coh ** 2
+        null2 = np.where(null2 < 0, 0.0, null2)
+        null = null2 ** 0.5
+        mask = (rho_coinc > coinc_threshold) & (rho_coh > coinc_threshold)
+        if do_null_cut:
+            mask &= (
+                ((null < null_min) & (rho_coh <= null_step))
+                | ((null < ((rho_coh - null_step) * null_grad + null_min))
+                   & (rho_coh > null_step)))
+        if not mask.any():
+            return [None] * K
+        tlab = tlab[mask]
+        coinc_idx_flat = coinc_idx_flat[mask]
+        snr_flat = snr_flat[:, mask]
+        rho_coinc = rho_coinc[mask]
+        rho_coh = rho_coh[mask]
+        null = null[mask]
+        _cbtoc('cb_gpu_cut', _ts)
+    else:
+        # --- Host path (bit-identical reference) ---------------------------
+        # Pull each coincident template's SNR series to the host once (both
+        # detectors) and gather the coincident-trigger values.
+        for k in range(K):
+            m = n_coinc[k]
+            if not m:
+                continue
+            s0, s1 = blk[k], blk[k + 1]
+            for a, ifo in enumerate(instruments):
+                _tp = _cbtic()
+                series = get_series(k, ifo)
+                _cbtoc('cb_pull', _tp)
+                _tg = _cbtic()
+                snr_flat[a, s0:s1] = series[det_frame_flat[ifo][s0:s1]]
+                _cbtoc('cb_gather', _tg)
 
-    # --- coincident_snr: cut 1 (rho_coinc > coinc_threshold) --------------
-    rho_coinc, keep = _coincident_snr_flat(snr_flat, coinc_threshold)
-    if not keep.any():
-        return [None] * K
-    tlab = tlab[keep]
-    coinc_idx_flat = coinc_idx_flat[keep]
-    snr_flat = snr_flat[:, keep]
-    rho_coinc = rho_coinc[keep]
+        # coincident_snr: cut 1 (rho_coinc > coinc_threshold)
+        _ts = _cbtic()
+        rho_coinc, keep = _coincident_snr_flat(snr_flat, coinc_threshold)
+        if not keep.any():
+            return [None] * K
+        tlab = tlab[keep]
+        coinc_idx_flat = coinc_idx_flat[keep]
+        snr_flat = snr_flat[:, keep]
+        rho_coinc = rho_coinc[keep]
+        _cbtoc('cb_coincsnr', _ts)
 
-    # --- coherent_snr: cut 2 (rho_coh > coinc_threshold) ------------------
-    rho_coh = _coherent_snr_flat(snr_flat, tlab, sigma_k, f_plus, f_cross,
-                                 instruments, projection)
-    above = rho_coh > coinc_threshold
-    if not above.any():
-        return [None] * K
-    tlab = tlab[above]
-    coinc_idx_flat = coinc_idx_flat[above]
-    snr_flat = snr_flat[:, above]
-    rho_coinc = rho_coinc[above]
-    rho_coh = rho_coh[above]
+        # coherent_snr: cut 2 (rho_coh > coinc_threshold)
+        _ts = _cbtic()
+        rho_coh = _coherent_snr_flat(snr_flat, tlab, sigma_k, f_plus, f_cross,
+                                     instruments, projection)
+        above = rho_coh > coinc_threshold
+        if not above.any():
+            return [None] * K
+        tlab = tlab[above]
+        coinc_idx_flat = coinc_idx_flat[above]
+        snr_flat = snr_flat[:, above]
+        rho_coinc = rho_coinc[above]
+        rho_coh = rho_coh[above]
+        _cbtoc('cb_cohsnr', _ts)
 
-    # --- null_snr: cut 3 (null cut) ---------------------------------------
-    null2 = rho_coinc ** 2 - rho_coh ** 2
-    null2 = np.where(null2 < 0, 0.0, null2)
-    null = null2 ** 0.5
-    if do_null_cut:
-        keepn = (
-            ((null < null_min) & (rho_coh <= null_step))
-            | ((null < ((rho_coh - null_step) * null_grad + null_min))
-               & (rho_coh > null_step)))
-        tlab = tlab[keepn]
-        coinc_idx_flat = coinc_idx_flat[keepn]
-        snr_flat = snr_flat[:, keepn]
-        rho_coinc = rho_coinc[keepn]
-        rho_coh = rho_coh[keepn]
-        null = null[keepn]
-    if len(tlab) == 0:
-        return [None] * K
+        # null_snr: cut 3 (null cut)
+        _ts = _cbtic()
+        null2 = rho_coinc ** 2 - rho_coh ** 2
+        null2 = np.where(null2 < 0, 0.0, null2)
+        null = null2 ** 0.5
+        if do_null_cut:
+            keepn = (
+                ((null < null_min) & (rho_coh <= null_step))
+                | ((null < ((rho_coh - null_step) * null_grad + null_min))
+                   & (rho_coh > null_step)))
+            tlab = tlab[keepn]
+            coinc_idx_flat = coinc_idx_flat[keepn]
+            snr_flat = snr_flat[:, keepn]
+            rho_coinc = rho_coinc[keepn]
+            rho_coh = rho_coh[keepn]
+            null = null[keepn]
+        if len(tlab) == 0:
+            return [None] * K
+        _cbtoc('cb_null', _ts)
+    _ts = _cbtic()
 
     # --- network chisq + reweighting (chisq stubbed to 0) -----------------
     # chisq is stubbed to zero in the FIR path, so network_chisq == 0 and the
@@ -495,4 +664,5 @@ def coherent_tile_segment(
             'network_chisq': network_chisq[sel],
             'num_events': int(s1 - s0),
         }
+    _cbtoc('cb_rw_scatter', _ts)
     return out
