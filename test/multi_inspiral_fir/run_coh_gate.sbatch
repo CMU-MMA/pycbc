@@ -87,7 +87,10 @@ echo ">> [$(date +%T)] Phase 1: BATCHED coherent (MAX_COARSE=${MAX_COARSE})"
 nvidia-smi --query-gpu=timestamp,utilization.gpu,utilization.memory,power.draw,memory.used \
     --format=csv,noheader,nounits -l 2 > "${SMP}" & SMI_PID=$!
 t0=$(date +%s)
-MIFIR_COH_BATCH=1 MIFIR_COH_PROFILE=1 MIFIR_PROFILE_SYNC=1 MIFIR_MAX_COARSE=${MAX_COARSE} \
+# COH_GPU=0 (default) keeps the batched path in host-float64 mode so Phase 3 is
+# a BIT-IDENTICAL gate vs the per-template reference. Set COH_GPU=1 to A/B the
+# GPU math path instead (then Phase 3 is ~1e-5, not exact -- use compare_triggers).
+MIFIR_COH_BATCH=1 MIFIR_COH_GPU=${COH_GPU:-0} MIFIR_COH_PROFILE=1 MIFIR_PROFILE_SYNC=1 MIFIR_MAX_COARSE=${MAX_COARSE} \
   python3 ${REPO}/bin/pycbc_multi_inspiral_fir $COMMON --output "${OUT_B}" \
   > "${GW}/batch.log" 2>&1
 ECB=$?; t1=$(date +%s); WALL_B=$((t1-t0))
