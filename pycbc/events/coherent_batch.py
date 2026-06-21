@@ -275,12 +275,35 @@ def coinc_indexes_2det(idx_dict, time_delay_idx, wraparound, instruments):
     a2 = idx_dict[i1]
     if len(a1) == 0 or len(a2) == 0:
         return np.array([], dtype=a1.dtype)
+    wrap1 = wraparound[i1]
     cpos1 = (a1 - time_delay_idx[i0]) % wraparound[i0]
-    cpos2 = (a2 - time_delay_idx[i1]) % wraparound[i1]
-    s2 = np.sort(cpos2)
-    lo = np.searchsorted(s2, cpos1, side='left')
-    hi = np.searchsorted(s2, cpos1, side='right')
-    return np.repeat(cpos1, hi - lo)
+    cpos2 = (a2 - time_delay_idx[i1]) % wrap1
+    n1, n2 = cpos1.size, cpos2.size
+    # ``counts[i]`` = number of detector-2 geocentric positions equal to cpos1[i].
+    # Two ways to get it, pick the cheaper:
+    #   - bincount over [0, wrap): O(n2 + wrap). Counts every position once.
+    #   - searchsorted on sorted cpos2: O(n1 log n2).
+    # On the loud bank a ringing template has ~wrap crossings in BOTH detectors,
+    # so n1*log(n2) >> wrap and the bincount wins by ~log(wrap) (it was the
+    # dominant per-template cost); on quiet templates (few crossings) searchsorted
+    # wins. Both give identical counts, so this is bit-identical.
+    if n2 >= 2 and n1 * np.log2(n2) > wrap1:
+        # bincount counts occurrences of each position; index by cpos1. Size it
+        # to cpos1's range (cpos1 < wraparound[i0]); bincount auto-extends past
+        # that if cpos2 reaches higher. No sort needed, robust to a wrapped
+        # (unsorted) cpos1/cpos2.
+        counts = np.bincount(cpos2, minlength=wraparound[i0])[cpos1]
+    else:
+        # searchsorted needs cpos2 sorted. The threshold returns time-sorted
+        # indices and the slide-0 window keeps idx-offset in [0, wrap) (no
+        # modulo wrap), so cpos2 is usually already sorted -- skip the O(n log n)
+        # sort after a cheap O(n) descent check; sort only if it wrapped.
+        if n2 > 1 and (cpos2[1:] < cpos2[:-1]).any():
+            cpos2 = np.sort(cpos2)
+        lo = np.searchsorted(cpos2, cpos1, side='left')
+        hi = np.searchsorted(cpos2, cpos1, side='right')
+        counts = hi - lo
+    return np.repeat(cpos1, counts)
 
 
 def build_projection_matrices(f_plus, f_cross, sigma_k, instruments,
@@ -489,14 +512,18 @@ def coherent_tile_segment(
     coinc_idx_k = [None] * K
     n_coinc = np.zeros(K, dtype=np.intp)
     for k in range(K):
+        _tf = _cbtic()
         idx_dict = {}
         for ifo in instruments:
             ii = idx_tile[ifo][k]
             lo = time_delay_idx_window[ifo]
             hi = lo + wraparound[ifo]
             idx_dict[ifo] = ii[np.logical_and(ii > lo, ii < hi)]
+        _cbtoc('cb_filter', _tf)
+        _tse = _cbtic()
         ci = coinc_indexes_2det(
             idx_dict, time_delay_idx_slide, wraparound, instruments)
+        _cbtoc('cb_search', _tse)
         coinc_idx_k[k] = ci
         n_coinc[k] = len(ci)
     _cbtoc('cb_coinc', _tc)
