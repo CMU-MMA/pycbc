@@ -1,14 +1,18 @@
 # Batched coherent combine for `pycbc_multi_inspiral_fir`
 
-**Branch:** `fir-coherent` (off `fir-readonce`).
+**Branches:** `fir-coherent` (off `fir-readonce`) -- the bit-identical host
+batching; `fir-coherent-accum` -- the pre-cluster, GPU math and bincount
+coincidence on top.
 **Goal:** the fine-template SNR was already batched onto the GPU (`fir-batch`/
 `fir-readonce`); that exposed the **coherent combine** -- still a Python call per
 fine template -- as the new bottleneck (~90-98% of the per-shard wall on the
-dense nsns bank, GPU idle ~90% of the time). Batch it, *without moving results*.
-**Result:** the coherent stage is no longer the bottleneck; the catastrophic
-case (a heavy nsns shard whose per-template path could not finish one coarse
-group in 2 h) now completes in seconds, **bit-for-bit identical** to the
-per-template reference.
+dense nsns bank, GPU idle ~90% of the time). Batch it.
+**Result:** the coherent stage is no longer the bottleneck -- a heavy nsns shard
+whose per-template path could not finish one coarse group in 2 h now completes in
+minutes (MC=8: intractable → 129 s). Every host-side fix is **bit-for-bit
+identical** to the per-template reference; the final on-device math step trades
+that for **~1e-7 agreement** (float32 GPU), a deliberate, approved relaxation
+within Gate A's ~1e-5 spec -- see §3-§4.
 
 ---
 
@@ -81,6 +85,34 @@ New module [`pycbc/events/coherent_batch.py`](../../pycbc/events/coherent_batch.
 
    Effect: `finalize` **872 s -> 1.5 s**; bounded-shard wall **1501 s -> 633 s**;
    Gate B still bit-for-bit identical.
+6. **Pre-cluster before EventManager accumulation** (`coherent_batch.
+   accumulate_and_cluster`). With finalize fixed, the new dominant was
+   `coh_accum` (**~60% / 380 s**): the EventManager built a structured record for
+   every coincident trigger (**79 M over groups 1-5**) and then clustered ~97% of
+   them away. Pre-clustering each template's events in numpy and adding only the
+   survivors cut `coh_accum` **380 s -> 1.8 s**. Bit-identical, but subtle: the
+   EventManager clusters **cumulatively** (after each segment's add), which is
+   path-dependent because FindChirp is a forward greedy scan. Neither
+   per-segment-independent clustering nor a single `cluster-once` over all
+   segments reproduces it (both fail the heavy A/B). `accumulate_and_cluster`
+   replays the exact cumulative sequence -- append a segment, re-cluster the
+   running survivor set -- ranking on `reweighted_snr` cast to the stored float32
+   over the network `time_index`. The driver then skips the EventManager cluster.
+   Validated by a full-shard A/B (2,602,431 network triggers, pre-cluster ON vs
+   OFF, bit-identical on every dataset).
+7. **GPU coherent math** (`_get_coh_math_kernel` / `coherent_math_gpu`). After
+   the host fixes, the coherent *statistic* dominated. A fused PyCUDA
+   ElementwiseKernel gathers the coincident-trigger SNR from the contiguous tile
+   pools (`tlab*L + det_frame`) and computes `rho_coinc` + the 2x2 coherent
+   bilinear on the device; the host then does null/newsnr/reweight + the cuts
+   (one AND mask) + scatter. float32 -> **~1e-7** vs the host float64 (the
+   user-approved ~1e-5 relaxation; matches FIR-CUDA-vs-CPU 1.79e-5%). The host
+   math is retained as the reference (`MIFIR_COH_GPU=0`). `cb_gpu_math 6 s` vs
+   the 87 s it replaced. **Not bit-identical** (GPU float32) -- see §3 Gate C.
+8. **Coincidence via bincount** (`coinc_indexes_2det`). Bit-identical: skip the
+   redundant `np.sort` (cpos2 already sorted in the slide-0 window) and, for
+   ringing templates, count matches with `np.bincount` (O(wrap)) instead of
+   `searchsorted` (O(n1 log n2)). `cb_coinc 37 -> 15 s`.
 
 Applicability guard (`_coh_batch_ok`): directed 2-detector zero-lag search,
 single sky position, non-`left+right` projection, no injection rejector. Anything
@@ -105,11 +137,17 @@ else falls back to the per-template reference automatically.
   0035, MAX_COARSE=3 so the per-template reference is tractable -- 1,462 real
   coincidences): `compare_triggers_identical.py --require-nonempty` →
   **`IDENTICAL GATE: PASS`**, every on-disk dataset bit-for-bit equal, A=1462
-  B=1462 network triggers. (The catastrophic groups cannot be cross-checked
-  against the reference because the reference cannot finish them; Gate A covers
-  the high-coincidence-count math on synthetic data, and the bookkeeping is
-  group-independent.)
-- **Gate C -- throughput + saturation** (`run_coh_throughput.sbatch`): see §4.
+  B=1462 network triggers. Run with `MIFIR_COH_GPU=0` (host math) so the whole
+  host path -- bincount coincidence + pre-cluster + dedup -- is checked
+  bit-for-bit. (The catastrophic groups cannot be cross-checked against the
+  reference because the reference cannot finish them; Gate A covers the
+  high-coincidence-count math on synthetic data, the pre-cluster is checked at
+  scale by the full-shard A/B in §4, and the bookkeeping is group-independent.)
+- **Gate C -- GPU math agreement + throughput** (`run_coh_throughput.sbatch`):
+  the on-device math is *not* bit-identical (float32). Full-shard A/B
+  (shard 0035, MC=8, GPU-math vs host-math, **2,602,431 triggers**):
+  2,602,428 match to max rel **1.19e-7**; 3 are clustering ties at identical SNR.
+  Throughput + the optimisation arc: see §4.
 
 ---
 
@@ -134,59 +172,94 @@ was re-profiled (handoff's mandate). Every stage stayed bit-for-bit identical
 |---|---|---|
 | per-template reference | `get_coinc_indexes` O(n1·n2) | **intractable** (group 4 alone > 2 h) |
 | + vectorised O(n log n) coincidence | `finalize` O(n_existing) scan 81% (872 s) | 1501 s |
-| + `finalize` dedup-skip (`dedup=False`) | `coh_accum` (event accumulation) | **633 s** |
+| + `finalize` dedup-skip (`dedup=False`) | `coh_accum` (event accumulation, 380 s) | 633 s |
+| + cumulative pre-cluster (add survivors only) | `coherent` math (the GPU-shaped floor) | **240 s** |
+| + GPU coherent math (fused gather+bilinear kernel) | `cb_coinc` (host coincidence, 37 s) | **154 s** |
+| + coincidence bincount (ringing templates) | `cb_rw_scatter` (newsnr+reweight+scatter, 21 s) | **129 s** |
 
-Profile after both fixes (groups 1-8): `coherent(math)=166 s`,
-**`coh_accum=380 s`** (per-template EventManager accumulation; a sub-key of the
-old `coherent`, so its % is vs the reduced total), `cluster=27 s`,
-`finalize=1.5 s`, `threshold=11 s`, `batch_snr=0.8 s`. `coh_coinc=0.0`,
-`coh_hostpull=0.0`.
+Three host-side terms were removed in turn, each the *measured* dominant of its
+stage and each bit-for-bit identical (re-profiled after every change, per the
+handoff mandate). The last -- `coh_accum` -- was not algorithmic waste but
+genuine volume: the loud shard yields ~27k coincident triggers per
+template-segment (**79 M accumulated over groups 1-5**), of which the
+per-template clustering keeps ~3%. Building structured records for all of them
+just to cluster 97% away was ~60% of the post-fix wall. Pre-clustering each
+template's events first (in numpy, replicating the EventManager's exact
+*cumulative* clustering) and adding only the survivors cut `coh_accum`
+**380 s → 1.8 s**.
 
-GPU saturation during the run: `gpu_util mean 0.8% / max 29%`, `power ~59 W` --
-**the GPU is idle**, because for this shard the GPU work (the already-fast batched
-SNR reconstruction + threshold, ~12 s) is tiny next to the coherent combine's
-*host-side* event accounting. "Feed the GPU" is the wrong frame for this stage:
-the win is removing the two host-side algorithmic catastrophes (O(n1·n2)
-coincidence, O(n_existing) finalize) so the loud shard is tractable at all.
+After the three host-side fixes the **coherent math** dominated (groups 1-8:
+`coherent=169 s`), which unlike the bookkeeping is genuinely GPU-shaped (a
+flat-axis 2x2 bilinear + |.|^2 over the coincident triggers). So the handoff's
+**Phase 2 was done here, not before** -- before the host catastrophes were
+removed it was ~5% and the GPU was starved by host work, not math. Two final
+optimisations:
 
-<!-- FILLED FROM full-shard run 979956: -->
-_Full-shard 0035 wall (all fixes): pending 979956._
+- **GPU coherent math** (`_get_coh_math_kernel`): one fused PyCUDA
+  ElementwiseKernel gathers the two detectors' coincident-trigger SNR from the
+  contiguous tile pools (global index `tlab*L + det_frame`) and computes
+  `rho_coinc` + the coherent bilinear; the host then does the cheap
+  null/newsnr/reweight + cuts (the cascade collapses to one AND mask) + scatter.
+  float32 -> **~1e-7** vs the host float64 (the user-approved ~1e-5 relaxation).
+  `cb_gpu_math=6 s` vs the 87 s of host gather+coincident+bilinear it replaced.
+- **Coincidence bincount**: `coinc_indexes_2det` skips the redundant sort (cpos2
+  already sorted in the slide-0 window) and, for ringing templates
+  (n1·log n2 > wrap), counts matches with `np.bincount` (O(wrap)) instead of
+  `searchsorted` (O(n1 log n2)). Bit-identical. `cb_coinc 37 -> 15 s`.
+
+Final profile (groups 1-8, MAX_COARSE=8): `cb_rw_scatter=21 s` (now dominant:
+newsnr+reweight + the per-template scatter), `cb_coinc=15 s`, `cluster=12 s`,
+`cb_gpu_cut=12 s` (host null + AND mask), `cb_gpu_math=6 s`. coherent stage
+**169 -> 62 s**, MC=8 wall **240 -> 129 s**.
+
+**Validation of the GPU math** (shard 0035 MC=8, **2,602,431 network triggers**,
+GPU-math vs host-math A/B): counts identical; **2,602,428 match with
+`coherent_snr`/`reweighted_snr` to max rel 1.19e-7** (float32 precision); the 3
+remaining are clustering ties at identical SNR (a neighbouring sample picked by
+the ~1e-7 `reweighted_snr`). The bit-identical pieces are unchanged: the
+host-math batched path == per-template reference (Gate B PASS, MC=3), and a
+full-shard pre-cluster ON/OFF A/B matched on every dataset (a per-segment-
+independent pre-cluster and a single `cluster-once` both FAILED -- FindChirp's
+forward greedy scan is path-dependent, so only the exact cumulative replication
+is correct).
 
 ---
 
 ## 5. New dominant term & remaining levers
 
-After both algorithmic catastrophes are removed, the dominant term is
-**`coh_accum` (~380 s / groups 1-8): per-template `add_template_events`**. Unlike
-the coincidence and finalize costs, this is **genuine, linear-in-real-events
-work** -- on the loud segment a few template families ring up thousands of real
-coincidences each, and every one is a network trigger that must be built and
-stored. It is not algorithmic waste, and on a typical (non-loud) segment -- where
-templates have a handful of coincidences -- it is negligible. So the two fixes
-delivered here are the structural wins; `coh_accum` is the honest floor for this
-worst-case shard.
+Five terms have been removed in turn -- the O(n1·n2) coincidence, the
+O(n_existing) finalize dedup scan, the `coh_accum` accumulate-then-discard, the
+host coherent math (GPU'd), and the coincidence `searchsorted` (bincount). The
+dominant is now **`cb_rw_scatter` ≈ 21 s** (groups 1-8): `ranking.newsnr` +
+`reweight_snr_by_null` (elementwise over the flat trigger axis) plus the
+per-template scatter of the survivors into the EventManager output dicts.
 
-**Phase 2 (move the coherent *math* on-device) is NOT the right lever.** The math
-is ~166 s (and most of that is the host gather, not arithmetic); the dominant
-`coh_accum`/`cluster` are host-side EventManager bookkeeping that does not map to
-the GPU, and the GPU work for this shard is already tiny. A GPU math port would
-not move the wall.
+Remaining levers (all linear in the loud shard's real-trigger volume, none a
+catastrophe):
+- **`cb_rw_scatter` (21 s):** the newsnr/reweight is elementwise and GPU-able
+  (~1e-5) -- it could fold into the existing coherent-math kernel (which already
+  has rho_coh/null on the device); the per-template scatter is host bookkeeping.
+- **`cb_gpu_cut` (12 s):** the host null + AND-mask after the GPU math. Could
+  move on-device with an on-device stream-compaction (like `threshold_cuda`),
+  returning only survivors -- removes the per-trigger scalar pull too.
+- **`cb_coinc` (15 s) / `cluster` (12 s):** the bincount coincidence and the
+  per-template cumulative FindChirp; both bit-identical and already O(n).
 
-**Remaining lever (future):** vectorise / batch the per-template EventManager
-accumulation (`add_template_events_to_ifo/_to_network` -- replace the
-`[x]*num_events` Python-list columns with `np.full`, and ideally build the tile's
-events in one structured-array pass), constrained by the per-template clustering
-that must still run between add and finalize. This is incremental, not
-structural.
+**On typical (non-loud) segments** this whole stage is small: every cost here
+scales with the coincident-trigger volume, which the loud SN2023tsz follow-up
+inflates enormously (~27k coincidences per template-segment). The two algorithmic
+fixes (coincidence, finalize) make the *typical* heavy shard fast; the pre-cluster
++ GPU math + bincount coincidence make the *worst-case loud* shard fast
+(intractable → 129 s for MC=8).
 
 ---
 
 ## 6. Files
 
 ```
-pycbc/events/coherent_batch.py                 (new)  vectorised coincidence + batched coherent math
+pycbc/events/coherent_batch.py                 (new)  bincount coincidence + batched coherent math + accumulate_and_cluster (cumulative pre-cluster) + GPU math kernel (coherent_math_gpu)
 pycbc/events/eventmgr.py                              finalize_template_events(dedup=False) shortcut (default unchanged)
-bin/pycbc_multi_inspiral_fir                          process_tile_coherent_batched + wiring + sub-step profiler
+bin/pycbc_multi_inspiral_fir                          process_tile_coherent_batched + wiring + sub-step profiler + pre-cluster
 test/test_multi_inspiral_fir.py                       TestCoherentBatch (Gate A parity)
 test/multi_inspiral_fir/run_coh_profile.sbatch (new)  Phase 0 sub-step profile
 test/multi_inspiral_fir/run_coh_gate.sbatch    (new)  Gate B identity + bounded speed
