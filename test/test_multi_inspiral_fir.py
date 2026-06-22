@@ -787,13 +787,13 @@ class TestCoherentBatch(unittest.TestCase):
                 f"trial {trial}: coinc mismatch (n1={n1}, n2={n2}, "
                 f"wrap={wrap}, tdi={tdi})")
 
-    def test_coinc_indexes_ndet_tile_matches_serial(self):
-        """The batched general N-detector coincidence (coherent_batch.
-        coinc_indexes_ndet_tile) reproduces coherent.get_coinc_indexes' per-
-        template np.unique path element-for-element, for 1-, 2- and 3-detector
-        networks across random tiles (empties, duplicate crossings, the window
-        filter, wraparound and non-zero time delays, and a count threshold that
-        rejects partial coincidences)."""
+    def test_coinc_indexes_ndet_matches_serial(self):
+        """The faster general N-detector coincidence (coherent_batch.
+        coinc_indexes_ndet, a timsort merge of the pre-sorted per-detector runs)
+        reproduces coherent.get_coinc_indexes' np.unique path element-for-element,
+        for 1-, 2- and 3-detector networks across random templates (empties,
+        duplicate crossings, wraparound, non-zero time delays, and a count
+        threshold that rejects partial coincidences)."""
         from pycbc.events import coherent as coh
         from pycbc.events import coherent_batch as cb
         rng = np.random.RandomState(0)
@@ -802,34 +802,24 @@ class TestCoherentBatch(unittest.TestCase):
         configs = [(['H1'], 1), (['H1', 'L1'], 1),
                    (['H1', 'L1', 'V1'], 2), (['H1', 'L1', 'V1'], 3)]
         for instruments, min_nifos in configs:
-            for trial in range(40):
-                K = int(rng.randint(1, 12))
+            for trial in range(60):
                 W = int(rng.randint(50, 4096))
                 wrap = {ifo: W for ifo in instruments}
                 tdw = {ifo: int(rng.randint(0, 30)) for ifo in instruments}
-                tds = tdw  # zero-lag: window and slide offsets coincide
-                idx_tile = {ifo: [] for ifo in instruments}
+                # Per-detector sorted, window-filtered indices (as the driver
+                # hands them in): inside (tdw, tdw+W), sorted, duplicates allowed.
+                idx_dict = {}
                 for ifo in instruments:
-                    for k in range(K):
-                        nn = int(rng.randint(0, 40))
-                        # span the window edges so the filter rejects some
-                        ii = rng.randint(max(0, tdw[ifo] - 5),
-                                         tdw[ifo] + W + 5, size=nn).astype(np.int32)
-                        idx_tile[ifo].append(np.sort(ii))
-                got_k, n_coinc = cb.coinc_indexes_ndet_tile(
-                    idx_tile, tdw, tds, wrap, instruments, min_nifos, K)
-                for k in range(K):
-                    idx_dict = {}
-                    for ifo in instruments:
-                        i2 = idx_tile[ifo][k]
-                        lo = tdw[ifo]
-                        idx_dict[ifo] = i2[np.logical_and(i2 > lo, i2 < lo + W)]
-                    ref = coh.get_coinc_indexes(idx_dict, tds, min_nifos, wrap)
-                    np.testing.assert_array_equal(
-                        np.asarray(ref), np.asarray(got_k[k]),
-                        f"{instruments} min{min_nifos} trial{trial} tmpl{k}")
-                    self.assertEqual(int(n_coinc[k]), len(ref),
-                                     f"{instruments} min{min_nifos} tmpl{k} count")
+                    nn = int(rng.randint(0, 60))
+                    ii = rng.randint(tdw[ifo] + 1, tdw[ifo] + W,
+                                     size=nn).astype(np.int32)
+                    idx_dict[ifo] = np.sort(ii)
+                ref = coh.get_coinc_indexes(idx_dict, tdw, min_nifos, wrap)
+                got = cb.coinc_indexes_ndet(idx_dict, tdw, wrap, min_nifos,
+                                            instruments)
+                np.testing.assert_array_equal(
+                    np.asarray(ref), np.asarray(got),
+                    f"{instruments} min{min_nifos} trial{trial}")
 
     def test_coherent_batch_matches_serial(self):
         """2-detector standard projection, with and without the null cut, over
