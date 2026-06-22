@@ -468,14 +468,24 @@ def coherent_tile_segment(
         do_null_cut, null_min, null_grad, null_step,
         chisq_index, chisq_nhigh, device_pools=None, pool_len=None):
     """Batched coherent combine for one (segment, slide, sky position) over a
-    tile of K fine templates. Two-detector network only (the production directed
-    search); raises for nifo != 2 so the caller falls back to the per-template
-    reference.
+    tile of K fine templates. Supports 1-, 2- and 3-detector networks (the
+    production directed search); raises for nifo not in {1,2,3} so the caller
+    falls back to the per-template reference.
+
+    The on-device GPU math is 2-detector only (the fixed two-pool bilinear
+    kernel); nifo in {1,3} use the (already detector-general) host coherent math.
+    nifo == 1 is the degenerate single-detector case: there is no coherent
+    projection or null (the 'standard' projection is singular for one detector),
+    so the network ``coherent_snr`` is just ``|s0|`` and ``null`` is 0 --
+    reproducing ``process_template``'s ``nifo == 1`` branch exactly (where
+    ``null_snr`` is never set, so the EventManager stores its zero-initialised 0).
 
     Parameters
     ----------
     instruments : list[str]
-        The (already sorted) detector names; ``len == 2``.
+        The (already sorted) detector names; ``1 <= len <= 3``. Must be sorted so
+        the gathered ``snr_flat`` rows align with ``get_projection_matrix``'s
+        ``sorted(sigma.keys())`` axis order (the host coherent math relies on it).
     idx_tile : dict[str, list[np.ndarray]]
         ``idx_tile[ifo][k]`` = above-threshold time indices (int) for template k,
         detector ifo, in that detector's analyze frame (as produced by the
@@ -515,10 +525,10 @@ def coherent_tile_segment(
         ``network_chisq`` (real), ``num_events``.
     """
     nifo = len(instruments)
-    if nifo != 2:
+    if nifo not in (1, 2, 3):
         raise NotImplementedError(
-            "coherent_tile_segment supports the 2-detector network only; "
-            "use the per-template reference for nifo != 2.")
+            "coherent_tile_segment supports 1-, 2- and 3-detector networks; "
+            "use the per-template reference for nifo not in {1,2,3}.")
     if projection == 'left+right':
         raise NotImplementedError(
             "coherent_tile_segment does not implement the 'left+right' "
@@ -543,8 +553,19 @@ def coherent_tile_segment(
             idx_dict[ifo] = ii[np.logical_and(ii > lo, ii < hi)]
         _cbtoc('cb_filter', _tf)
         _tse = _cbtic()
-        ci = coinc_indexes_2det(
-            idx_dict, time_delay_idx_slide, wraparound, instruments)
+        # Coincidence dispatch mirrors coherent.get_coinc_indexes exactly: the
+        # O(n^2) Cython twodet helper is used ONLY for the 2-detector min_nifos==2
+        # case (and is what coinc_indexes_2det vectorises bit-identically); every
+        # other case (nifo 1 or 3, or 2 with min_nifos!=2) takes get_coinc_indexes'
+        # general np.unique path, which is already O(n log n) -- never the
+        # catastrophe, so it needs no special batching.
+        if nifo == 2 and nifo_sngl_snr_threshold == 2:
+            ci = coinc_indexes_2det(
+                idx_dict, time_delay_idx_slide, wraparound, instruments)
+        else:
+            ci = coh.get_coinc_indexes(
+                idx_dict, time_delay_idx_slide, nifo_sngl_snr_threshold,
+                wraparound)
         _cbtoc('cb_search', _tse)
         coinc_idx_k[k] = ci
         n_coinc[k] = len(ci)
@@ -567,8 +588,10 @@ def coherent_tile_segment(
         det_frame_flat[ifo] = (
             (coinc_idx_flat + time_delay_idx_slide[ifo]) % wraparound[ifo])
     reweighted = None  # set by the GPU path (kernel); computed on host otherwise
-    if device_pools is not None and projection == 'standard':
+    if device_pools is not None and projection == 'standard' and nifo == 2:
         # --- GPU path: fused gather + coincident/coherent/null/reweight ----
+        # 2-detector only: the kernel has two fixed SNR pools and the 2x2
+        # 'standard' bilinear. nifo in {1,3} fall through to the host math below.
         # One device kernel does the memory-bound bilinear + |.|^2 + null +
         # reweight over the coincident triggers (the host coherent math's
         # dominant cost); only the threshold cuts + the scatter stay on the host.
@@ -609,8 +632,9 @@ def coherent_tile_segment(
         _cbtoc('cb_gpu_cut', _ts)
     else:
         # --- Host path (bit-identical reference) ---------------------------
-        # Pull each coincident template's SNR series to the host once (both
-        # detectors) and gather the coincident-trigger values.
+        # Pull each coincident template's SNR series to the host once (per
+        # detector) and gather the coincident-trigger values. The loop is
+        # detector-general (nifo rows), so it serves nifo 1, 2 and 3 alike.
         for k in range(K):
             m = n_coinc[k]
             if not m:
@@ -635,39 +659,52 @@ def coherent_tile_segment(
         rho_coinc = rho_coinc[keep]
         _cbtoc('cb_coincsnr', _ts)
 
-        # coherent_snr: cut 2 (rho_coh > coinc_threshold)
-        _ts = _cbtic()
-        rho_coh = _coherent_snr_flat(snr_flat, tlab, sigma_k, f_plus, f_cross,
-                                     instruments, projection)
-        above = rho_coh > coinc_threshold
-        if not above.any():
-            return [None] * K
-        tlab = tlab[above]
-        coinc_idx_flat = coinc_idx_flat[above]
-        snr_flat = snr_flat[:, above]
-        rho_coinc = rho_coinc[above]
-        rho_coh = rho_coh[above]
-        _cbtoc('cb_cohsnr', _ts)
+        if nifo == 1:
+            # Single-detector degenerate case: process_template skips the
+            # coherent projection and null entirely (the 'standard' projection is
+            # singular for one detector). It stores coherent_snr = |s0| (a plain
+            # np.abs of the detector SNR, NOT rho_coinc's sqrt(s*conj) form) and
+            # never sets null_snr, so the EventManager keeps its 0. Match both:
+            # rho_coh = |s0| and null = 0; no coherent/null cut. The shared tail
+            # then sets reweighted = newsnr(|s0|) (no null reweight for nifo==1).
+            _ts = _cbtic()
+            rho_coh = np.abs(snr_flat[0]).astype(np.float64)
+            null = np.zeros(len(tlab), dtype=np.float64)
+            _cbtoc('cb_cohsnr', _ts)
+        else:
+            # coherent_snr: cut 2 (rho_coh > coinc_threshold)
+            _ts = _cbtic()
+            rho_coh = _coherent_snr_flat(snr_flat, tlab, sigma_k, f_plus,
+                                         f_cross, instruments, projection)
+            above = rho_coh > coinc_threshold
+            if not above.any():
+                return [None] * K
+            tlab = tlab[above]
+            coinc_idx_flat = coinc_idx_flat[above]
+            snr_flat = snr_flat[:, above]
+            rho_coinc = rho_coinc[above]
+            rho_coh = rho_coh[above]
+            _cbtoc('cb_cohsnr', _ts)
 
-        # null_snr: cut 3 (null cut)
-        _ts = _cbtic()
-        null2 = rho_coinc ** 2 - rho_coh ** 2
-        null2 = np.where(null2 < 0, 0.0, null2)
-        null = null2 ** 0.5
-        if do_null_cut:
-            keepn = (
-                ((null < null_min) & (rho_coh <= null_step))
-                | ((null < ((rho_coh - null_step) * null_grad + null_min))
-                   & (rho_coh > null_step)))
-            tlab = tlab[keepn]
-            coinc_idx_flat = coinc_idx_flat[keepn]
-            snr_flat = snr_flat[:, keepn]
-            rho_coinc = rho_coinc[keepn]
-            rho_coh = rho_coh[keepn]
-            null = null[keepn]
-        if len(tlab) == 0:
-            return [None] * K
-        _cbtoc('cb_null', _ts)
+            # null_snr: cut 3 (null cut)
+            _ts = _cbtic()
+            null2 = rho_coinc ** 2 - rho_coh ** 2
+            null2 = np.where(null2 < 0, 0.0, null2)
+            null = null2 ** 0.5
+            if do_null_cut:
+                keepn = (
+                    ((null < null_min) & (rho_coh <= null_step))
+                    | ((null < ((rho_coh - null_step) * null_grad + null_min))
+                       & (rho_coh > null_step)))
+                tlab = tlab[keepn]
+                coinc_idx_flat = coinc_idx_flat[keepn]
+                snr_flat = snr_flat[:, keepn]
+                rho_coinc = rho_coinc[keepn]
+                rho_coh = rho_coh[keepn]
+                null = null[keepn]
+            if len(tlab) == 0:
+                return [None] * K
+            _cbtoc('cb_null', _ts)
     _ts = _cbtic()
 
     # --- network chisq + reweighting (chisq stubbed to 0) -----------------
@@ -679,9 +716,12 @@ def coherent_tile_segment(
     if reweighted is None:
         reweighted = ranking.newsnr(rho_coh, network_chisq,
                                     q=chisq_index, n=chisq_nhigh)
-        reweighted = coh.reweight_snr_by_null(
-            reweighted, null, rho_coh,
-            null_min=null_min, null_grad=null_grad, null_step=null_step)
+        # nifo == 1 has no null statistic, so process_template stops at newsnr;
+        # the multi-detector path additionally down-weights by the null SNR.
+        if nifo > 1:
+            reweighted = coh.reweight_snr_by_null(
+                reweighted, null, rho_coh,
+                null_min=null_min, null_grad=null_grad, null_step=null_step)
 
     # Recompute the detector-frame indices for the survivors and gather the
     # per-detector coherent trigger SNRs (== the carried snr_flat, but recomputed

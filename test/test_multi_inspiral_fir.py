@@ -577,6 +577,8 @@ class TestCoherentBatch(unittest.TestCase):
             return None
         rho_coinc, coinc_idx, coinc_triggers = coh.coincident_snr(
             snr_dict, coinc_idx, coinc_thr, tdi_slide)
+        null = None
+        rho_coh = None
         if len(coinc_idx) != 0 and nifo > 1:
             fpd = {ifo: fp[ifo] for ifo in instruments}
             fcd = {ifo: fc[ifo] for ifo in instruments}
@@ -597,15 +599,26 @@ class TestCoherentBatch(unittest.TestCase):
             for ifo in instruments}
         coherent_ifo_trigs = {
             ifo: snr_dict[ifo][coinc_idx_det_frame[ifo]] for ifo in instruments}
-        num_events = len(rho_coh)
+        if nifo == 1:
+            # Mirror process_template's single-detector branch: no coherent
+            # projection or null, coherent_snr = |s0|, null_snr left at 0, and
+            # reweighted = newsnr(|s0|) (no reweight_snr_by_null).
+            num_events = len(coinc_idx)
+            rho_sngl = abs(snr_dict[instruments[0]][
+                coinc_idx_det_frame[instruments[0]]])
+            rho_coh = rho_sngl
+            null = np.zeros(num_events, dtype=np.float64)
+        else:
+            num_events = len(rho_coh)
         chisq = {ifo: np.zeros(num_events, np.float32) for ifo in instruments}
         chisq_dof = {ifo: np.ones(num_events, np.int32) for ifo in instruments}
         network_chisq_dict = coh.network_chisq(chisq, chisq_dof,
                                                coherent_ifo_trigs)
         reweighted_snr = ranking.newsnr(rho_coh, network_chisq_dict, q=q, n=n)
-        reweighted_snr = coh.reweight_snr_by_null(
-            reweighted_snr, null, rho_coh, null_min=null_min,
-            null_grad=null_grad, null_step=null_step)
+        if nifo > 1:
+            reweighted_snr = coh.reweight_snr_by_null(
+                reweighted_snr, null, rho_coh, null_min=null_min,
+                null_grad=null_grad, null_step=null_step)
         return {
             'coinc_idx': coinc_idx,
             'coinc_idx_det_frame': coinc_idx_det_frame,
@@ -615,25 +628,32 @@ class TestCoherentBatch(unittest.TestCase):
             'network_chisq': np.real(network_chisq_dict),
             'num_events': num_events}
 
-    def _run_case(self, projection, do_null_cut, seed):
+    # Per-detector test parameters for up to a 3-detector network. The values
+    # are arbitrary but fixed so the projection matrices are reproducible.
+    _TDI = {'H1': 0, 'L1': 7, 'V1': 13}
+    _FP = {'H1': 0.8, 'L1': -0.5, 'V1': 0.4}
+    _FC = {'H1': 0.3, 'L1': 0.9, 'V1': -0.6}
+    _SIGMASQ = {'H1': 1.7e43, 'L1': 2.1e43, 'V1': 1.3e43}
+
+    def _run_case(self, instruments, nifo_sngl_thr, projection, do_null_cut,
+                  seed):
         from pycbc.events import coherent_batch as cb
         rng = np.random.RandomState(seed)
-        instruments = ['H1', 'L1']
+        nifo = len(instruments)
         K = 40
         L = 4096
         wrap = {ifo: L for ifo in instruments}
         # Small per-detector time delays (geocentric -> detector frame).
-        tdi = {'H1': 0, 'L1': 7}
+        tdi = {ifo: self._TDI[ifo] for ifo in instruments}
         coinc_thr = 4.0
         sngl_thr = 4.0
-        nifo_sngl_thr = 2
         null_min, null_grad, null_step = 5.25, 0.2, 20.0
         q, n = 6.0, 2.0
         # Antenna patterns + per-template sigma (built the same way the driver
         # does so the projection matrices match bit-for-bit).
-        fp = {'H1': 0.8, 'L1': -0.5}
-        fc = {'H1': 0.3, 'L1': 0.9}
-        coarse_sigmasq = {'H1': 1.7e43, 'L1': 2.1e43}
+        fp = {ifo: self._FP[ifo] for ifo in instruments}
+        fc = {ifo: self._FC[ifo] for ifo in instruments}
+        coarse_sigmasq = {ifo: self._SIGMASQ[ifo] for ifo in instruments}
         sig_rescale = rng.uniform(0.5, 1.5, size=K).astype(np.float64)
         sigma_k = np.empty((K, len(instruments)), dtype=np.float64)
         for a, ifo in enumerate(instruments):
@@ -644,16 +664,22 @@ class TestCoherentBatch(unittest.TestCase):
         for k in range(K):
             snr = {ifo: (rng.randn(L) + 1j * rng.randn(L)).astype(np.complex64)
                    * 0.3 for ifo in instruments}
-            # Seed coincident spikes (same geocentric index in both detectors)
-            # plus single-detector spikes, with a spread of amplitudes so the
-            # coinc / coherent / null cuts each reject some triggers.
+            # Seed network spikes at a shared geocentric index but only in a
+            # random SUBSET of detectors (size 1..nifo). The coincidence keeps
+            # positions present in >= nifo_sngl_thr detectors, so this exercises
+            # both the count threshold (a subset below it is rejected) and the
+            # coherent/null cuts (a spread of per-detector amplitudes), plus
+            # single-detector loud points that never coincide.
             n_coinc = rng.randint(0, 8)
             gs = rng.choice(np.arange(50, L - 50), size=n_coinc, replace=False)
             for g in gs:
-                amp = rng.uniform(2.5, 12.0)
-                for ifo in instruments:
+                base = rng.uniform(2.5, 12.0)
+                m = rng.randint(1, nifo + 1)
+                chosen = rng.choice(instruments, size=m, replace=False)
+                for ifo in chosen:
                     df = (int(g) + tdi[ifo]) % L
                     ph = rng.uniform(0, 2 * np.pi)
+                    amp = base * rng.uniform(0.7, 1.3)
                     snr[ifo][df] = amp * np.exp(1j * ph)
             # A few single-detector loud points (no coincidence).
             for ifo in instruments:
@@ -748,18 +774,38 @@ class TestCoherentBatch(unittest.TestCase):
                 f"wrap={wrap}, tdi={tdi})")
 
     def test_coherent_batch_matches_serial(self):
-        """Standard projection, with and without the null cut, over several
-        random seeds -- every template's batched result is bit-identical to the
-        serial per-template cascade."""
+        """2-detector standard projection, with and without the null cut, over
+        several random seeds -- every template's batched result is bit-identical
+        to the serial per-template cascade."""
         for seed in (1, 2, 3, 7, 11):
-            self._run_case('standard', True, seed)
-            self._run_case('standard', False, seed)
+            self._run_case(['H1', 'L1'], 2, 'standard', True, seed)
+            self._run_case(['H1', 'L1'], 2, 'standard', False, seed)
 
     def test_coherent_batch_matches_serial_circular(self):
-        """Left/right circular projections are also bit-identical."""
+        """2-detector left/right circular projections are also bit-identical."""
         for seed in (1, 5, 9):
-            self._run_case('left', True, seed)
-            self._run_case('right', True, seed)
+            self._run_case(['H1', 'L1'], 2, 'left', True, seed)
+            self._run_case(['H1', 'L1'], 2, 'right', True, seed)
+
+    def test_coherent_batch_matches_serial_3det(self):
+        """3-detector network (H1 L1 V1, min_nifos=2): the coincidence takes
+        get_coinc_indexes' general np.unique path and the host coherent math is
+        run over a 3-wide projection -- still bit-identical to the per-template
+        cascade, with and without the null cut, for standard and circular."""
+        for seed in (1, 2, 3, 7, 11):
+            self._run_case(['H1', 'L1', 'V1'], 2, 'standard', True, seed)
+            self._run_case(['H1', 'L1', 'V1'], 2, 'standard', False, seed)
+        for seed in (1, 5, 9):
+            self._run_case(['H1', 'L1', 'V1'], 2, 'left', True, seed)
+            self._run_case(['H1', 'L1', 'V1'], 2, 'right', True, seed)
+
+    def test_coherent_batch_matches_serial_1det(self):
+        """Single-detector degenerate case (min_nifos=1): no coherent projection
+        or null; coherent_snr = |s0|, null = 0, reweighted = newsnr(|s0|). The
+        batched path must reproduce process_template's nifo==1 branch exactly."""
+        for seed in (1, 2, 3, 7, 11):
+            self._run_case(['H1'], 1, 'standard', True, seed)
+            self._run_case(['H1'], 1, 'standard', False, seed)
 
 
 if __name__ == '__main__':

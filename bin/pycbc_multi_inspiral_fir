@@ -827,12 +827,12 @@ with ctx:
         _prof['finalize'] += time.time() - _t0
 
     # Conditions under which the batched coherent combine reproduces the
-    # per-template path: the directed 2-detector zero-lag search with a single
-    # sky position and a non-'left+right' projection. (num_slides/positions and
-    # the left+right combine keep the per-template path; injections too, since
+    # per-template path: the directed 1-, 2- or 3-detector zero-lag search with a
+    # single sky position and a non-'left+right' projection. (num_slides/positions
+    # and the left+right combine keep the per-template path; injections too, since
     # the per-trigger injection-window cut is not modelled here.)
     _coh_batch_ok = (
-        nifo == 2 and num_slides == 1 and len(sky_positions) == 1
+        nifo in (1, 2, 3) and num_slides == 1 and len(sky_positions) == 1
         and args.projection in ('standard', 'left', 'right')
         and not any(inj_filter_rejector[ifo].enabled
                     for ifo in args.instruments))
@@ -846,7 +846,9 @@ with ctx:
     # instead of on the host. 'standard' projection only; ~1e-5 vs the host path
     # (float32 GPU math). MIFIR_COH_GPU=0 falls back to the host coherent math
     # (still batched) for the A/B comparison.
-    _coh_gpu = (_coh_batch and args.projection == 'standard'
+    # The on-device kernel is 2-detector only (two fixed SNR pools + the 2x2
+    # bilinear); nifo in {1,3} use the batched host coherent math.
+    _coh_gpu = (_coh_batch and nifo == 2 and args.projection == 'standard'
                 and os.environ.get("MIFIR_COH_GPU", "1") != "0")
     if on_cuda:
         if _coh_batch:
@@ -872,7 +874,10 @@ with ctx:
         template order so the on-disk result is identical to the per-template
         path. Only the (host-latency-bound) statistic math is batched; the
         bookkeeping control flow mirrors ``process_template`` exactly.
-        Directed 2-detector zero-lag, single sky position (see _coh_batch_ok).
+        Directed 1-, 2- or 3-detector zero-lag, single sky position (see
+        _coh_batch_ok). The network add below is detector-agnostic: it writes
+        coherent_snr = rho_coh and null_snr = null, which for nifo == 1 are |s0|
+        and 0 -- exactly what process_template's single-detector branch stores.
         """
         position_index = 0
         slide0 = 0
