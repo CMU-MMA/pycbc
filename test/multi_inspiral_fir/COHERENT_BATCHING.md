@@ -306,29 +306,38 @@ The 3-detector coherent **math** was the whole motivation: on a heavily-3-detect
 directed search the host path is ~92% coherent math. Benchmark on the GW190814
 directed search, shard 0 (86,227 templates, H1L1V1, A100, one segment):
 
-| | host (per-template) | GPU (3x3 kernel) |
-|---|---|---|
-| shard wall | 5329 s | **988 s** (5.4x) |
-| rate | 16 templ/s | **87 templ/s** |
-| coherent stage | 92 % | 46 % (338 s) |
-| coherent **math** (`cb_gpu_math`) | ~4900 s (host) | **7.7 s** |
+| | host (per-template) | + GPU 3x3 kernel | + timsort coincidence |
+|---|---|---|---|
+| shard wall | 5329 s | 988 s (5.4x) | **822 s (6.5x)** |
+| rate | 16 templ/s | 87 templ/s | **105 templ/s** |
+| coherent stage | 92 % | 46 % (338 s) | **29 % (168 s)** |
+| coherent **math** (`cb_gpu_math`) | ~4900 s (host) | 7.7 s | 8.0 s |
+| coincidence (`cb_search`) | (in the math) | 294.7 s | **123.9 s** |
 
-The kernel did exactly its job: the coherent math collapsed from ~4900 s to
-**7.7 s**. The 338 s coherent stage is now dominated NOT by the math but by the
-**3-detector coincidence** (`cb_coinc` 312 s, of which `cb_search` 294.7 s --
-`get_coinc_indexes`' general `np.unique` path, called per template). So the next
-lever for 3-detector loud data is the coincidence (the analogue of the 2-detector
-`bincount` fix), plus the SNR/threshold pipeline which is now ~75 % of the
-non-coherent wall. The triple-coincident half of the search drops from
-~21,000 GPU-hr to ~4,000 (5.4x); GPU-accelerating the 3-det coincidence next would
-approach the 2-detector 449 templ/s.
+Two levers, in turn:
+
+1. **GPU 3x3 kernel** -- the coherent math collapsed from ~4900 s to ~8 s. That
+   exposed the **3-detector coincidence** as the new dominant coherent cost
+   (`cb_search` 294.7 s = `get_coinc_indexes`' `np.unique` per template).
+2. **`coinc_indexes_ndet`** (timsort merge of the pre-sorted per-detector runs)
+   cut `cb_search` to **123.9 s (2.4x)**. NB: a first attempt that batched one
+   `np.unique` over the whole tile *regressed* to 491 s -- one big sort (`M log M`)
+   does more work than K small sorts (`sum m_k log m_k`); the win was a *cheaper
+   per-template sort* (timsort exploits the sorted runs), not fewer sorts. A
+   per-template `bincount` is non-viable here (W ~ 7e6 samples -> O(W) per call).
+
+The coherent stage is now 29% of the wall; the dominant terms are the SNR/threshold
+pipeline (`threshold` ~39%, `batch_snr` ~20%). The triple-coincident half of the
+GW190814 search drops from ~21,000 GPU-hr to ~3,200 (6.5x); the remaining coherent
+lever is the residual `cb_search` 124 s (e.g. an on-device or run-merge
+intersection), but the threshold pipeline is now the larger target.
 
 ---
 
 ## 7. Files
 
 ```
-pycbc/events/coherent_batch.py                 (new)  N-det coincidence dispatch + batched coherent math (1/2/3-det) + accumulate_and_cluster (cumulative pre-cluster) + GPU math kernels (2-det & 3-det, fold null/reweight)
+pycbc/events/coherent_batch.py                 (new)  coincidence dispatch (coinc_indexes_2det / coinc_indexes_ndet timsort) + batched coherent math (1/2/3-det) + accumulate_and_cluster (cumulative pre-cluster) + GPU math kernels (2-det & 3-det, fold null/reweight)
 pycbc/events/eventmgr.py                              finalize_template_events(dedup=False) shortcut (default unchanged)
 bin/pycbc_multi_inspiral_fir                          process_tile_coherent_batched + wiring + sub-step profiler + pre-cluster; _coh_batch_ok nifo in (1,2,3), _coh_gpu nifo in (2,3)
 test/test_multi_inspiral_fir.py                       TestCoherentBatch (Gate A parity, nifo 1/2/3 + 3-det GPU-vs-host)
