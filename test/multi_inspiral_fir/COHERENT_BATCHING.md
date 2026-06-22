@@ -279,34 +279,61 @@ as intractable on the per-template path.
   vectorised `coinc_indexes_2det`).
 - **nifo == 3** reuses the host coincident/coherent/null math unchanged -- it was
   already detector-general (operates on the `(nifo, N)` `snr_flat` and the general
-  `get_projection_matrix`).
+  `get_projection_matrix`) -- and is additionally **GPU-accelerated** (below).
 - **nifo == 1** is degenerate: the `standard` projection is singular for one
   detector, so `process_template` skips the coherent/null entirely, stores
   `coherent_snr = |s0|`, never sets `null_snr` (the EventManager keeps its
   zero-init `0`), and reweights with `newsnr(|s0|)` only (no
-  `reweight_snr_by_null`). The batched path reproduces this exactly.
-- **The GPU math kernel stays 2-detector only** (two fixed SNR pools + the 2x2
-  bilinear). nifo in {1,3} run the batched **host** float64 math, so their
-  batched-vs-reference A/B is bit-EXACT (not ~1e-5). `_coh_gpu` requires nifo==2.
+  `reweight_snr_by_null`). The batched path reproduces this exactly; it stays on
+  the **host** (no projection to GPU), bit-EXACT vs the reference.
+- **The GPU math kernel covers 2 AND 3 detectors** (`coh_gather_bilinear` /
+  `coh_gather_bilinear_3det`: a fixed 2- or 3-pool gather + the 2x2 / 3x3
+  `standard` bilinear, cached by `(scheme_state, nifo)`). `_coh_gpu` is enabled
+  for `nifo in {2,3}`; the 3rd detector's SNR pool is already device-resident, so
+  there is no extra transfer. float32 -> ~1e-5 vs the host math.
 
 Gates: `TestCoherentBatch` gains `_3det` (H1L1V1, min_nifos=2, standard+circular,
-null on/off) and `_1det` cases, all bit-identical to the serial cascade on CPU and
-CUDA (17/17). `run_ndet_gpu_ab.sbatch` runs each network batched-vs-reference on a
-GPU node (zeroNoise + one injection, `--processing-scheme cuda`): both
-`compare_triggers_identical` gates PASS, with the batched path confirmed engaged
-(log: "Coherent combine: BATCHED ... On-device math: off (host)").
+null on/off) + `_1det` (all bit-identical to the serial cascade, CPU+CUDA, 18/18)
+and `_3det_gpu_matches_host` (CUDA-only; the 3x3 device kernel vs the host math,
+~1e-4 with the cuts disabled so the survivor sets match). `run_ndet_gpu_ab.sbatch`
+on a GPU node: nifo 1 & 3 host-batched == per-template reference (bit-identical),
+the nifo=3 device path confirmed engaged ("On-device math: ON"), and the nifo=3
+GPU-vs-host triggers agree (coherent/reweighted 7e-8, null 6e-5).
+
+### GPU 3-detector throughput (the payoff)
+
+The 3-detector coherent **math** was the whole motivation: on a heavily-3-detector
+directed search the host path is ~92% coherent math. Benchmark on the GW190814
+directed search, shard 0 (86,227 templates, H1L1V1, A100, one segment):
+
+| | host (per-template) | GPU (3x3 kernel) |
+|---|---|---|
+| shard wall | 5329 s | **988 s** (5.4x) |
+| rate | 16 templ/s | **87 templ/s** |
+| coherent stage | 92 % | 46 % (338 s) |
+| coherent **math** (`cb_gpu_math`) | ~4900 s (host) | **7.7 s** |
+
+The kernel did exactly its job: the coherent math collapsed from ~4900 s to
+**7.7 s**. The 338 s coherent stage is now dominated NOT by the math but by the
+**3-detector coincidence** (`cb_coinc` 312 s, of which `cb_search` 294.7 s --
+`get_coinc_indexes`' general `np.unique` path, called per template). So the next
+lever for 3-detector loud data is the coincidence (the analogue of the 2-detector
+`bincount` fix), plus the SNR/threshold pipeline which is now ~75 % of the
+non-coherent wall. The triple-coincident half of the search drops from
+~21,000 GPU-hr to ~4,000 (5.4x); GPU-accelerating the 3-det coincidence next would
+approach the 2-detector 449 templ/s.
 
 ---
 
 ## 7. Files
 
 ```
-pycbc/events/coherent_batch.py                 (new)  N-det coincidence dispatch + batched coherent math (1/2/3-det) + accumulate_and_cluster (cumulative pre-cluster) + GPU math kernel (2-det, folds null/reweight)
+pycbc/events/coherent_batch.py                 (new)  N-det coincidence dispatch + batched coherent math (1/2/3-det) + accumulate_and_cluster (cumulative pre-cluster) + GPU math kernels (2-det & 3-det, fold null/reweight)
 pycbc/events/eventmgr.py                              finalize_template_events(dedup=False) shortcut (default unchanged)
-bin/pycbc_multi_inspiral_fir                          process_tile_coherent_batched + wiring + sub-step profiler + pre-cluster; _coh_batch_ok nifo in (1,2,3), _coh_gpu nifo==2
-test/test_multi_inspiral_fir.py                       TestCoherentBatch (Gate A parity, nifo 1/2/3)
+bin/pycbc_multi_inspiral_fir                          process_tile_coherent_batched + wiring + sub-step profiler + pre-cluster; _coh_batch_ok nifo in (1,2,3), _coh_gpu nifo in (2,3)
+test/test_multi_inspiral_fir.py                       TestCoherentBatch (Gate A parity, nifo 1/2/3 + 3-det GPU-vs-host)
 test/multi_inspiral_fir/run_coh_profile.sbatch (new)  Phase 0 sub-step profile
 test/multi_inspiral_fir/run_coh_gate.sbatch    (new)  Gate B 2-det identity (COH_GPU=0) + bounded speed
 test/multi_inspiral_fir/run_coh_throughput.sbatch (new)  Gate C full-shard throughput
-test/multi_inspiral_fir/run_ndet_gpu_ab.sbatch (new)  nifo 1 & 3 batched-vs-reference identity (GPU)
+test/multi_inspiral_fir/run_ndet_gpu_ab.sbatch (new)  nifo 1 & 3 host-identity + nifo 3 GPU-vs-host parity (GPU)
 ```
