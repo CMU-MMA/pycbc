@@ -446,6 +446,89 @@ def coinc_indexes_2det(idx_dict, time_delay_idx, wraparound, instruments):
     return np.repeat(cpos1, counts)
 
 
+def coinc_indexes_ndet_tile(idx_tile, time_delay_idx_window, time_delay_idx_slide,
+                            wraparound, instruments, min_nifos, K):
+    """Batched general N-detector coincidence over a whole tile of K templates,
+    bit-identical to calling ``coherent.get_coinc_indexes`` (its non-twodet
+    ``np.unique`` path) once per template.
+
+    The per-template path is the dominant 3-detector cost: ``get_coinc_indexes``
+    runs one ``np.unique`` (a sort) per template, and on loud data each template
+    has tens of thousands of single-detector crossings, so K sorts plus the Python
+    per-call overhead dominate (``cb_search`` ~295 s on a GW190814 shard, ~92% of
+    the GPU-accelerated coherent stage). This folds all K templates onto one axis:
+    ``key = tlab*W + position`` (``W`` = the shared analyze length) keeps the
+    templates disjoint, so ONE ``np.unique`` over the whole tile reproduces the K
+    per-template uniques exactly --
+
+      * within each template the surviving positions come out sorted ascending
+        (``np.unique`` sorts the keys, which orders by ``tlab`` then ``position``),
+        matching the per-template ``np.unique``;
+      * the per-``(template, position)`` occurrence count is the number of
+        detectors carrying that position (each detector contributes a given
+        window-filtered position at most once), i.e. the same count
+        ``get_coinc_indexes`` thresholds with ``> min_nifos - 1``.
+
+    The window filter (``td_window < idx < td_window + W``) and the geocentric
+    position (``(idx - td_slide) % W``) reproduce coherent_tile_segment's
+    per-template filter + ``get_coinc_indexes`` exactly; only the loop is gone.
+    For ``nifo == 1`` (``min_nifos == 1``) the count threshold keeps every unique
+    position, matching ``get_coinc_indexes``' single-detector ``return counts[0]``.
+
+    Parameters
+    ----------
+    idx_tile : dict[str, list[np.ndarray]]
+        ``idx_tile[ifo][k]`` = above-threshold indices for template k (detector
+        frame), length-K list per detector.
+    time_delay_idx_window, time_delay_idx_slide : dict[str, int]
+        Window-filter offset and coincidence (slide) offset (equal for zero-lag).
+    wraparound : dict[str, int]
+        Per-detector wrap; the FIR driver uses the same analyze length for all.
+    instruments : list[str]
+    min_nifos : int
+        Keep positions present in ``> min_nifos - 1`` detectors.
+    K : int
+        Number of templates in the tile.
+
+    Returns
+    -------
+    (coinc_idx_k, n_coinc) : (list[np.ndarray], np.ndarray)
+        Per-template sorted coincident geocentric positions and their counts.
+    """
+    W = int(wraparound[instruments[0]])
+    empty = ([np.array([], dtype=np.int64) for _ in range(K)],
+             np.zeros(K, dtype=np.intp))
+    keys = []
+    for ifo in instruments:
+        arrs = idx_tile[ifo]
+        lens = np.array([len(a) for a in arrs], dtype=np.intp)
+        if lens.sum() == 0:
+            continue
+        allidx = np.concatenate(arrs)
+        tlab = np.repeat(np.arange(K), lens)
+        lo = time_delay_idx_window[ifo]
+        w = wraparound[ifo]
+        m = (allidx > lo) & (allidx < lo + w)
+        allidx = allidx[m]
+        tlab = tlab[m]
+        pos = (allidx - time_delay_idx_slide[ifo]) % w
+        # key = tlab*W + pos: disjoint per template (pos < W), so one np.unique
+        # over the tile == K per-template uniques.
+        keys.append(tlab.astype(np.int64) * W + pos.astype(np.int64))
+    if not keys:
+        return empty
+    uniq, cnt = np.unique(np.concatenate(keys), return_counts=True)
+    keep = uniq[cnt > min_nifos - 1]
+    if keep.size == 0:
+        return empty
+    ktl = (keep // W).astype(np.intp)   # template label (ascending, since sorted)
+    kpos = keep % W                     # geocentric position (ascending per tlab)
+    n_coinc = np.bincount(ktl, minlength=K).astype(np.intp)
+    # keep is sorted -> ktl is non-decreasing -> contiguous per-template blocks.
+    coinc_idx_k = np.split(kpos, np.cumsum(n_coinc)[:-1])
+    return coinc_idx_k, n_coinc
+
+
 def build_projection_matrices(f_plus, f_cross, sigma_k, instruments,
                               projection="standard"):
     """Vectorised ``coherent.get_projection_matrix`` over a tile of K templates.
@@ -653,40 +736,40 @@ def coherent_tile_segment(
             "projection; use the per-template reference.")
     K = len(idx_tile[instruments[0]])
 
-    # --- Per-template coincidence (the one ragged step) -------------------
-    # Window-filter each detector's indices (vectorised intent, but the arrays
-    # are per template), then the 2-detector coincidence (cheap Cython). The
-    # output coinc_idx[k] is in geocentric time, ordered exactly as the serial
-    # path produces it.
+    # --- Coincidence (the one ragged step) --------------------------------
+    # Dispatch mirrors coherent.get_coinc_indexes exactly: the O(n^2) Cython
+    # twodet helper is used ONLY for the 2-detector min_nifos==2 case (vectorised
+    # bit-identically per template by coinc_indexes_2det); every other case
+    # (nifo 1 or 3, or 2 with min_nifos!=2) takes get_coinc_indexes' general
+    # np.unique path -- batched across the whole tile here (coinc_indexes_ndet_
+    # tile: ONE np.unique instead of K), which was the dominant 3-detector cost
+    # once the coherent math moved on-device. coinc_idx[k] is in geocentric time,
+    # ordered exactly as the serial path produces it.
     _tc = _cbtic()
-    coinc_idx_k = [None] * K
-    n_coinc = np.zeros(K, dtype=np.intp)
-    for k in range(K):
-        _tf = _cbtic()
-        idx_dict = {}
-        for ifo in instruments:
-            ii = idx_tile[ifo][k]
-            lo = time_delay_idx_window[ifo]
-            hi = lo + wraparound[ifo]
-            idx_dict[ifo] = ii[np.logical_and(ii > lo, ii < hi)]
-        _cbtoc('cb_filter', _tf)
-        _tse = _cbtic()
-        # Coincidence dispatch mirrors coherent.get_coinc_indexes exactly: the
-        # O(n^2) Cython twodet helper is used ONLY for the 2-detector min_nifos==2
-        # case (and is what coinc_indexes_2det vectorises bit-identically); every
-        # other case (nifo 1 or 3, or 2 with min_nifos!=2) takes get_coinc_indexes'
-        # general np.unique path, which is already O(n log n) -- never the
-        # catastrophe, so it needs no special batching.
-        if nifo == 2 and nifo_sngl_snr_threshold == 2:
+    if nifo == 2 and nifo_sngl_snr_threshold == 2:
+        coinc_idx_k = [None] * K
+        n_coinc = np.zeros(K, dtype=np.intp)
+        for k in range(K):
+            _tf = _cbtic()
+            idx_dict = {}
+            for ifo in instruments:
+                ii = idx_tile[ifo][k]
+                lo = time_delay_idx_window[ifo]
+                hi = lo + wraparound[ifo]
+                idx_dict[ifo] = ii[np.logical_and(ii > lo, ii < hi)]
+            _cbtoc('cb_filter', _tf)
+            _tse = _cbtic()
             ci = coinc_indexes_2det(
                 idx_dict, time_delay_idx_slide, wraparound, instruments)
-        else:
-            ci = coh.get_coinc_indexes(
-                idx_dict, time_delay_idx_slide, nifo_sngl_snr_threshold,
-                wraparound)
+            _cbtoc('cb_search', _tse)
+            coinc_idx_k[k] = ci
+            n_coinc[k] = len(ci)
+    else:
+        _tse = _cbtic()
+        coinc_idx_k, n_coinc = coinc_indexes_ndet_tile(
+            idx_tile, time_delay_idx_window, time_delay_idx_slide, wraparound,
+            instruments, nifo_sngl_snr_threshold, K)
         _cbtoc('cb_search', _tse)
-        coinc_idx_k[k] = ci
-        n_coinc[k] = len(ci)
     _cbtoc('cb_coinc', _tc)
 
     if n_coinc.sum() == 0:
