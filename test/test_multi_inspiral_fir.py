@@ -635,9 +635,14 @@ class TestCoherentBatch(unittest.TestCase):
     _FC = {'H1': 0.3, 'L1': 0.9, 'V1': -0.6}
     _SIGMASQ = {'H1': 1.7e43, 'L1': 2.1e43, 'V1': 1.3e43}
 
-    def _run_case(self, instruments, nifo_sngl_thr, projection, do_null_cut,
-                  seed):
-        from pycbc.events import coherent_batch as cb
+    def _gen_tile(self, instruments, nifo_sngl_thr, seed):
+        """Build a random K-template tile for ``instruments`` and return every
+        coherent_tile_segment input, shared by the host-vs-serial and the
+        GPU-vs-host parity cases. Seeds network spikes at a shared geocentric
+        index in a random detector SUBSET (size 1..nifo) -- so the coincidence
+        count threshold (a subset below nifo_sngl_thr is rejected) and the
+        coherent/null cuts (a spread of per-detector amplitudes) are all
+        exercised -- plus single-detector loud points that never coincide."""
         rng = np.random.RandomState(seed)
         nifo = len(instruments)
         K = 40
@@ -664,12 +669,6 @@ class TestCoherentBatch(unittest.TestCase):
         for k in range(K):
             snr = {ifo: (rng.randn(L) + 1j * rng.randn(L)).astype(np.complex64)
                    * 0.3 for ifo in instruments}
-            # Seed network spikes at a shared geocentric index but only in a
-            # random SUBSET of detectors (size 1..nifo). The coincidence keeps
-            # positions present in >= nifo_sngl_thr detectors, so this exercises
-            # both the count threshold (a subset below it is rejected) and the
-            # coherent/null cuts (a spread of per-detector amplitudes), plus
-            # single-detector loud points that never coincide.
             n_coinc = rng.randint(0, 8)
             gs = rng.choice(np.arange(50, L - 50), size=n_coinc, replace=False)
             for g in gs:
@@ -681,7 +680,6 @@ class TestCoherentBatch(unittest.TestCase):
                     ph = rng.uniform(0, 2 * np.pi)
                     amp = base * rng.uniform(0.7, 1.3)
                     snr[ifo][df] = amp * np.exp(1j * ph)
-            # A few single-detector loud points (no coincidence).
             for ifo in instruments:
                 for _ in range(rng.randint(0, 5)):
                     p = rng.randint(0, L)
@@ -691,6 +689,22 @@ class TestCoherentBatch(unittest.TestCase):
                 snr_full_tile[ifo].append(snr[ifo])
                 ii = np.flatnonzero(np.abs(snr[ifo]) > sngl_thr).astype(np.int32)
                 idx_tile[ifo].append(ii)
+        return dict(
+            instruments=instruments, nifo=nifo, K=K, L=L, wrap=wrap, tdi=tdi,
+            coinc_thr=coinc_thr, nifo_sngl_thr=nifo_sngl_thr, null_min=null_min,
+            null_grad=null_grad, null_step=null_step, q=q, n=n, fp=fp, fc=fc,
+            sigma_k=sigma_k, idx_tile=idx_tile, snr_full_tile=snr_full_tile)
+
+    def _run_case(self, instruments, nifo_sngl_thr, projection, do_null_cut,
+                  seed):
+        from pycbc.events import coherent_batch as cb
+        d = self._gen_tile(instruments, nifo_sngl_thr, seed)
+        K, sigma_k, fp, fc = d['K'], d['sigma_k'], d['fp'], d['fc']
+        tdi, wrap, idx_tile = d['tdi'], d['wrap'], d['idx_tile']
+        snr_full_tile, coinc_thr = d['snr_full_tile'], d['coinc_thr']
+        null_min, null_grad, null_step = (d['null_min'], d['null_grad'],
+                                          d['null_step'])
+        q, n = d['q'], d['n']
 
         def get_series(k, ifo):
             return snr_full_tile[ifo][k]
@@ -806,6 +820,80 @@ class TestCoherentBatch(unittest.TestCase):
         for seed in (1, 2, 3, 7, 11):
             self._run_case(['H1'], 1, 'standard', True, seed)
             self._run_case(['H1'], 1, 'standard', False, seed)
+
+    def _run_gpu_vs_host_case(self, instruments, nifo_sngl_thr, seed):
+        """Run the SAME random tile through the GPU coherent-math kernel
+        (device_pools set) and the detector-general host math (device_pools=None)
+        and require agreement to ~1e-4 (float32 GPU vs float64 host).
+
+        coinc_threshold=0 with the null cut OFF means there are NO cuts, so the
+        host and GPU survivor sets are IDENTICAL (every coincident trigger) -- the
+        comparison then isolates the kernel arithmetic from float32-vs-float64
+        cut-boundary ties (which are exercised separately by the real-data A/B and
+        the nifo-agnostic 2-det mask). The device pools use the driver's K*L
+        contiguous layout (gather index tlab*L + det_frame)."""
+        from pycbc.events import coherent_batch as cb
+        from pycbc.types import Array
+        d = self._gen_tile(instruments, nifo_sngl_thr, seed)
+        K, L, sigma_k, fp, fc = d['K'], d['L'], d['sigma_k'], d['fp'], d['fc']
+        tdi, wrap, idx_tile = d['tdi'], d['wrap'], d['idx_tile']
+        snr_full_tile = d['snr_full_tile']
+        nm, ngr, ns = d['null_min'], d['null_grad'], d['null_step']
+        q, n = d['q'], d['n']
+        cth, do_cut = 0.0, False
+
+        def get_series(k, ifo):
+            return snr_full_tile[ifo][k]
+
+        host = cb.coherent_tile_segment(
+            instruments, idx_tile, get_series, sigma_k, fp, fc, tdi, tdi, wrap,
+            nifo_sngl_thr, cth, 'standard', do_cut, nm, ngr, ns, q, n)
+        with _context:
+            # Device SNR pools: each detector's K series concatenated into one
+            # K*L contiguous buffer (the driver's out_pool layout).
+            pools = {ifo: Array(np.concatenate(
+                        [snr_full_tile[ifo][k] for k in range(K)]
+                     ).astype(np.complex64)).data for ifo in instruments}
+            gpu = cb.coherent_tile_segment(
+                instruments, idx_tile, get_series, sigma_k, fp, fc, tdi, tdi,
+                wrap, nifo_sngl_thr, cth, 'standard', do_cut, nm, ngr, ns, q, n,
+                device_pools=pools, pool_len=L)
+
+        n_with = 0
+        for k in range(K):
+            h, g = host[k], gpu[k]
+            if h is None:
+                self.assertIsNone(g, f"template {k}: GPU events but host none")
+                continue
+            self.assertIsNotNone(g, f"template {k}: host events but GPU none")
+            self.assertEqual(h['num_events'], g['num_events'],
+                             f"template {k}: count (no cuts -> must match)")
+            np.testing.assert_array_equal(h['coinc_idx'], g['coinc_idx'],
+                                          f"template {k}: coinc_idx")
+            for key in ('rho_coinc', 'rho_coh', 'null', 'reweighted_snr'):
+                np.testing.assert_allclose(
+                    g[key], h[key], rtol=2e-4, atol=2e-4,
+                    err_msg=f"template {k}: {key} GPU-vs-host")
+            for ifo in instruments:
+                # The gathered per-detector SNRs are the same float32 values at
+                # the same indices on both paths -- agree to round-off.
+                np.testing.assert_allclose(
+                    g['coherent_ifo_trigs'][ifo], h['coherent_ifo_trigs'][ifo],
+                    rtol=1e-5, atol=1e-5,
+                    err_msg=f"template {k}: ifo_trigs {ifo}")
+            n_with += 1
+        self.assertGreater(n_with, 0, "no template produced a network trigger")
+        print(f"  3-det GPU-vs-host kernel parity [seed={seed}]: {n_with} "
+              "templates agree to ~1e-4")
+
+    def test_coherent_batch_3det_gpu_matches_host(self):
+        """The 3-detector GPU coherent-math kernel (coh_gather_bilinear_3det)
+        agrees with the detector-general host coherent math to ~1e-4 (float32 vs
+        float64). CUDA-only -- on CPU there is no device path to compare."""
+        if _scheme != 'cuda':
+            self.skipTest("GPU coherent-math kernel only runs under --scheme cuda")
+        for seed in (1, 2, 3, 7, 11):
+            self._run_gpu_vs_host_case(['H1', 'L1', 'V1'], 2, seed)
 
 
 if __name__ == '__main__':

@@ -1,15 +1,21 @@
 #!/bin/bash
-# Gate: the batched coherent path is bit-identical to the per-template reference
-# for the 1- and 3-detector networks (the 2-detector case has its own loud-data
-# gate, run_coh_gate.sbatch). The batched path only engages under CUDA, so this
-# runs on a GPU node; the GPU math kernel is 2-detector only, so nifo in {1,3}
-# use the batched HOST coherent math -- which must match the per-template path
-# EXACTLY (both float64). For each network:
-#   batch : --processing-scheme cuda, MIFIR_COH_BATCH=1 (the new batched path)
-#   ref   : --processing-scheme cuda, MIFIR_COH_BATCH=0 (per-template reference)
-#   gate  : compare_triggers_identical.py --require-nonempty  (exact)
+# Gate: the batched coherent path for the 1- and 3-detector networks (the 2-det
+# case has run_coh_gate.sbatch). Runs on a GPU node; the batched path only
+# engages under CUDA. For each network the legs are:
+#
+#   nifo == 1 (single): the GPU kernel never engages (degenerate, no projection),
+#     so the only check is batched-HOST == per-template reference, BIT-IDENTICAL
+#     (compare_triggers_identical).
+#
+#   nifo == 3 (three): two legs --
+#     (a) host identity : MIFIR_COH_GPU=0 batched == MIFIR_COH_BATCH=0 reference,
+#         BIT-IDENTICAL (the batched host float64 math is the reference).
+#     (b) GPU parity    : MIFIR_COH_GPU=1 (the new 3x3 device kernel) vs the
+#         host-batched output, agreeing to ~1e-5 (float32 vs float64), with the
+#         on-device path CONFIRMED engaged ("On-device math: ON" in --verbose).
+#
 # zeroNoise + one injection, so the only triggers are the (loud) injection -- a
-# handful, enough for a bit-identical A/B without a multi-hour reference.
+# handful, enough for an A/B without a multi-hour reference.
 #
 # Submit: sbatch test/multi_inspiral_fir/run_ndet_gpu_ab.sbatch
 #
@@ -64,13 +70,10 @@ python3 ${REPO}/bin/pycbc_create_injections \
 
 FIR_ARGS="--bank-file ${BASE}/ratio_bank.hdf --fir-length 4096 --batch-size 64 \
   --template-normalization-method precalculated_sigma"
-
 GATE=0
 
-# run_ab LABEL  "INSTRUMENT FLAGS..."  NIFO_THR
-run_ab() {
-    local label=$1 net=$2 nifo_thr=$3
-    local cmn="${net} --projection standard \
+common_args() {  # $1 = instrument flags
+    echo "$1 --projection standard \
       --trigger-time ${EVENT} --ra ${RA} --dec ${DEC} \
       --gps-start-time ${GPS_START} --gps-end-time ${GPS_END} \
       --trig-start-time ${TRIG_START} --trig-end-time ${TRIG_END} \
@@ -79,35 +82,82 @@ run_ab() {
       --sample-rate ${SR} \
       --segment-length 256 --segment-start-pad 111 --segment-end-pad 17 \
       --psd-model ${PSD_MODEL} --strain-high-pass 25 --pad-data 8 \
-      --sngl-snr-threshold 3.0 --nifo-sngl-snr-threshold ${nifo_thr} \
-      --coinc-threshold 0.0 \
+      --sngl-snr-threshold 3.0 --nifo-sngl-snr-threshold $2 --coinc-threshold 0.0 \
       --cluster-method window --cluster-window 0.1 --processing-scheme cuda"
-    local outb="${D}/${label}_batch.hdf" outr="${D}/${label}_ref.hdf"
-
-    echo ">> [$(date +%T)] ${label}: BATCHED (MIFIR_COH_BATCH=1, cuda)"
-    MIFIR_COH_BATCH=1 python3 ${REPO}/bin/pycbc_multi_inspiral_fir $cmn $FIR_ARGS \
-        --output "${outb}" > "${D}/${label}_batch.log" 2>&1
-    echo "   exit=$?"; grep -E "Coherent combine|batching not" "${D}/${label}_batch.log" | head -1
-
-    echo ">> [$(date +%T)] ${label}: REFERENCE (MIFIR_COH_BATCH=0, cuda)"
-    MIFIR_COH_BATCH=0 python3 ${REPO}/bin/pycbc_multi_inspiral_fir $cmn $FIR_ARGS \
-        --output "${outr}" > "${D}/${label}_ref.log" 2>&1
-    echo "   exit=$?"
-
-    echo ">> [$(date +%T)] ${label}: identical-trigger gate"
-    if [ -s "${outb}" ] && [ -s "${outr}" ]; then
-        python3 ${HERE}/compare_triggers_identical.py \
-            --a "${outr}" --b "${outb}" --label "ndet-${label}" --require-nonempty
-        [ $? -ne 0 ] && GATE=1
-    else
-        echo "   FAIL: missing output (batch=$(stat -c%s "${outb}" 2>/dev/null||echo 0) ref=$(stat -c%s "${outr}" 2>/dev/null||echo 0))"
-        echo "   --- batch tail ---"; tail -15 "${D}/${label}_batch.log"
-        GATE=1
-    fi
 }
 
-run_ab single "--instruments H1 --fake-strain H1:zeroNoise --channel-name H1:FAKE" 1
-run_ab three  "--instruments H1 L1 V1 --fake-strain H1:zeroNoise L1:zeroNoise V1:zeroNoise --channel-name H1:FAKE L1:FAKE V1:FAKE" 2
+# ---- single (nifo=1): batched HOST == per-template reference (bit-identical) --
+S_NET="--instruments H1 --fake-strain H1:zeroNoise --channel-name H1:FAKE"
+SCMN=$(common_args "$S_NET" 1)
+echo ">> [$(date +%T)] single: batched (BATCH=1, cuda)  vs  reference (BATCH=0)"
+MIFIR_COH_BATCH=1 python3 ${REPO}/bin/pycbc_multi_inspiral_fir $SCMN $FIR_ARGS \
+    --output "${D}/single_batch.hdf" > "${D}/single_batch.log" 2>&1; echo "   batch exit=$?"
+MIFIR_COH_BATCH=0 python3 ${REPO}/bin/pycbc_multi_inspiral_fir $SCMN $FIR_ARGS \
+    --output "${D}/single_ref.hdf"   > "${D}/single_ref.log" 2>&1;   echo "   ref exit=$?"
+if [ -s "${D}/single_batch.hdf" ] && [ -s "${D}/single_ref.hdf" ]; then
+    python3 ${HERE}/compare_triggers_identical.py \
+        --a "${D}/single_ref.hdf" --b "${D}/single_batch.hdf" \
+        --label "ndet-single (host-identical)" --require-nonempty || GATE=1
+else
+    echo "   FAIL: missing single output"; tail -15 "${D}/single_batch.log"; GATE=1
+fi
+
+# ---- three (nifo=3): (a) host==ref identical, (b) GPU vs host ~1e-5 -----------
+T_NET="--instruments H1 L1 V1 --fake-strain H1:zeroNoise L1:zeroNoise V1:zeroNoise --channel-name H1:FAKE L1:FAKE V1:FAKE"
+TCMN=$(common_args "$T_NET" 2)
+echo ">> [$(date +%T)] three: reference (BATCH=0)"
+MIFIR_COH_BATCH=0 python3 ${REPO}/bin/pycbc_multi_inspiral_fir $TCMN $FIR_ARGS \
+    --output "${D}/three_ref.hdf" > "${D}/three_ref.log" 2>&1; echo "   ref exit=$?"
+echo ">> [$(date +%T)] three: batched HOST (BATCH=1, COH_GPU=0)"
+MIFIR_COH_BATCH=1 MIFIR_COH_GPU=0 python3 ${REPO}/bin/pycbc_multi_inspiral_fir $TCMN $FIR_ARGS \
+    --output "${D}/three_hostbatch.hdf" > "${D}/three_hostbatch.log" 2>&1; echo "   hostbatch exit=$?"
+echo ">> [$(date +%T)] three: batched GPU (BATCH=1, COH_GPU=1, verbose)"
+MIFIR_COH_BATCH=1 MIFIR_COH_GPU=1 python3 ${REPO}/bin/pycbc_multi_inspiral_fir $TCMN $FIR_ARGS \
+    --output "${D}/three_gpubatch.hdf" --verbose > "${D}/three_gpubatch.log" 2>&1; echo "   gpubatch exit=$?"
+
+echo ">> [$(date +%T)] three (a): host-batched == reference (bit-identical)"
+if [ -s "${D}/three_hostbatch.hdf" ] && [ -s "${D}/three_ref.hdf" ]; then
+    python3 ${HERE}/compare_triggers_identical.py \
+        --a "${D}/three_ref.hdf" --b "${D}/three_hostbatch.hdf" \
+        --label "ndet-three (host-identical)" --require-nonempty || GATE=1
+else
+    echo "   FAIL: missing three host/ref output"; tail -15 "${D}/three_hostbatch.log"; GATE=1
+fi
+
+echo ">> [$(date +%T)] three (b): on-device kernel engaged?"
+if grep -q "On-device math: ON" "${D}/three_gpubatch.log"; then
+    echo "   PASS: $(grep 'Coherent combine' "${D}/three_gpubatch.log" | head -1 | sed 's/.*INFO : //')"
+else
+    echo "   FAIL: nifo=3 GPU kernel did NOT engage (expected 'On-device math: ON')"
+    grep -E "Coherent combine|batching not" "${D}/three_gpubatch.log" | head -2; GATE=1
+fi
+
+echo ">> [$(date +%T)] three (b): GPU vs host coherent SNR ~1e-5"
+python3 - "${D}/three_gpubatch.hdf" "${D}/three_hostbatch.hdf" <<'PY' || GATE=1
+import sys, h5py, numpy as np
+def load(p):
+    with h5py.File(p, 'r') as f:
+        g = f['network']
+        return (g['coherent_snr'][()], g['reweighted_snr'][()],
+                g['null_snr'][()])
+gc, gr, gn = load(sys.argv[1])
+hc, hr, hn = load(sys.argv[2])
+print(f"  GPU={len(gc)} host={len(hc)} triggers")
+# Loud-injection triggers sit well clear of the cuts, so the two runs produce the
+# same trigger multiset; compare the sorted value distributions (key-free, robust
+# to ordering). max|rel| over the matched count must be <= 1e-4 (float32 vs f64).
+m = min(len(gc), len(hc))
+def mr(a, b):
+    if m == 0:
+        return np.inf
+    a = np.sort(a)[::-1][:m]; b = np.sort(b)[::-1][:m]
+    return float(np.max(np.abs(a - b) / np.maximum(np.abs(b), 1e-30)))
+mc, mrw, mn = mr(gc, hc), mr(gr, hr), mr(gn, hn)
+print(f"  max|rel| coherent={mc:.2e} reweighted={mrw:.2e} null={mn:.2e}")
+ok = (m > 0 and abs(len(gc) - len(hc)) <= 2 and mc <= 1e-4 and mrw <= 1e-4)
+print("  GPU-vs-host PARITY:", "PASS" if ok else "FAIL")
+sys.exit(0 if ok else 1)
+PY
 
 echo "================ done: $(date)  (gate=${GATE}) ================"
 echo "work: ${D}"

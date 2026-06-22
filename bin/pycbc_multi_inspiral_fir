@@ -846,9 +846,11 @@ with ctx:
     # instead of on the host. 'standard' projection only; ~1e-5 vs the host path
     # (float32 GPU math). MIFIR_COH_GPU=0 falls back to the host coherent math
     # (still batched) for the A/B comparison.
-    # The on-device kernel is 2-detector only (two fixed SNR pools + the 2x2
-    # bilinear); nifo in {1,3} use the batched host coherent math.
-    _coh_gpu = (_coh_batch and nifo == 2 and args.projection == 'standard'
+    # The on-device kernel covers 2- and 3-detector networks (fixed 2- or 3-pool
+    # bilinear); nifo == 1 (degenerate, no projection) uses the host math. The
+    # device_pools dict below is keyed by every instrument, so the 3rd pool is
+    # already resident for nifo == 3 -- no extra host->device transfer.
+    _coh_gpu = (_coh_batch and nifo in (2, 3) and args.projection == 'standard'
                 and os.environ.get("MIFIR_COH_GPU", "1") != "0")
     if on_cuda:
         if _coh_batch:

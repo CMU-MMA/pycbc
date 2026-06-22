@@ -89,7 +89,7 @@ def _get_coh_math_kernel():
     """
     import pycbc.scheme
     from pycuda.elementwise import ElementwiseKernel
-    key = id(pycbc.scheme.mgr.state)
+    key = (id(pycbc.scheme.mgr.state), 2)
     krnl = _coh_math_kernel_cache.get(key)
     if krnl is None:
         krnl = ElementwiseKernel(
@@ -129,6 +129,75 @@ def _get_coh_math_kernel():
             "out_rew[i] = dw ? (rcoh / rwf) : rcoh; "
             "out_s0[i] = s0; out_s1[i] = s1;",
             "coh_gather_bilinear")
+        _coh_math_kernel_cache[key] = krnl
+    return krnl
+
+
+def _get_coh_math_kernel_3det():
+    """3-detector analogue of :func:`_get_coh_math_kernel`: a fused gather +
+    coincident/coherent/null/reweight kernel with a THIRD SNR pool and the 3x3
+    'standard' bilinear (``proj`` row-major (K,3,3), ``b = tlab[i]*9``).
+
+    Identical in structure and float32 precision to the 2-detector kernel (so it
+    agrees with the detector-general host coherent math to ~1e-5); the only
+    changes are the extra pool/gather (``pool2``/``gidx2``), the 3-term coincident
+    sum, the 3x3 contraction, and the extra ``out_s2`` output. The null + reweight
+    blocks are detector-count-independent and copied verbatim. Cached in the same
+    dict as the 2-det kernel, keyed ``(scheme_state, 3)``.
+    """
+    import pycbc.scheme
+    from pycuda.elementwise import ElementwiseKernel
+    key = (id(pycbc.scheme.mgr.state), 3)
+    krnl = _coh_math_kernel_cache.get(key)
+    if krnl is None:
+        krnl = ElementwiseKernel(
+            "pycuda::complex<float> *pool0, pycuda::complex<float> *pool1, "
+            "pycuda::complex<float> *pool2, "
+            "int *gidx0, int *gidx1, int *gidx2, float *proj, int *tlab, "
+            "float null_min, float null_grad, float null_step, "
+            "float *rho_coinc, float *rho_coh, float *out_null, float *out_rew, "
+            "pycuda::complex<float> *out_s0, pycuda::complex<float> *out_s1, "
+            "pycuda::complex<float> *out_s2",
+            "pycuda::complex<float> s0 = pool0[gidx0[i]]; "
+            "pycuda::complex<float> s1 = pool1[gidx1[i]]; "
+            "pycuda::complex<float> s2 = pool2[gidx2[i]]; "
+            "float s0r = s0.real(), s0i = s0.imag(); "
+            "float s1r = s1.real(), s1i = s1.imag(); "
+            "float s2r = s2.real(), s2i = s2.imag(); "
+            "float rcoinc = sqrtf(s0r*s0r + s0i*s0i + s1r*s1r + s1i*s1i "
+            "                     + s2r*s2r + s2i*s2i); "
+            "rho_coinc[i] = rcoinc; "
+            "int b = tlab[i] * 9; "
+            "float P00 = proj[b],   P01 = proj[b+1], P02 = proj[b+2], "
+            "      P10 = proj[b+3], P11 = proj[b+4], P12 = proj[b+5], "
+            "      P20 = proj[b+6], P21 = proj[b+7], P22 = proj[b+8]; "
+            # snr_proj_j = sum_k conj(s_k) * P[j][k]  (P real; conj negates imag)
+            "float sp0r = s0r*P00 + s1r*P01 + s2r*P02, "
+            "      sp0i = -s0i*P00 - s1i*P01 - s2i*P02; "
+            "float sp1r = s0r*P10 + s1r*P11 + s2r*P12, "
+            "      sp1i = -s0i*P10 - s1i*P11 - s2i*P12; "
+            "float sp2r = s0r*P20 + s1r*P21 + s2r*P22, "
+            "      sp2i = -s0i*P20 - s1i*P21 - s2i*P22; "
+            # rho_coh2 = sum_j snr_proj_j * s_j ; rho_coh = |sqrt(rho_coh2)|
+            "float r2r = sp0r*s0r - sp0i*s0i + sp1r*s1r - sp1i*s1i "
+            "            + sp2r*s2r - sp2i*s2i; "
+            "float r2i = sp0r*s0i + sp0i*s0r + sp1r*s1i + sp1i*s1r "
+            "            + sp2r*s2i + sp2i*s2r; "
+            "float rcoh = sqrtf(sqrtf(r2r*r2r + r2i*r2i)); "
+            "rho_coh[i] = rcoh; "
+            # null = sqrt(max(0, rho_coinc^2 - rho_coh^2))
+            "float null2 = rcoinc*rcoinc - rcoh*rcoh; "
+            "float nullv = (null2 > 0.0f) ? sqrtf(null2) : 0.0f; "
+            "out_null[i] = nullv; "
+            # reweighted = reweight_snr_by_null(newsnr(rho_coh, 0), null, rho_coh)
+            "float nm1 = null_min - 1.0f; float rwf; int dw; "
+            "if (rcoh > null_step) { "
+            "  dw = (nullv > (rcoh*null_grad + nm1)) ? 1 : 0; "
+            "  rwf = 1.0f + nullv - nm1 - (rcoh - null_step)*null_grad; "
+            "} else { dw = (nullv > nm1) ? 1 : 0; rwf = 1.0f + nullv - nm1; } "
+            "out_rew[i] = dw ? (rcoh / rwf) : rcoh; "
+            "out_s0[i] = s0; out_s1[i] = s1; out_s2[i] = s2;",
+            "coh_gather_bilinear_3det")
         _coh_math_kernel_cache[key] = krnl
     return krnl
 
@@ -178,6 +247,55 @@ def coherent_math_gpu(pool0, pool1, gidx0, gidx1, proj_flat, tlab,
                            range=slice(0, n, 1))
     return (out_s0.get(), out_s1.get(), rho_coinc.get(), rho_coh.get(),
             out_null.get(), out_rew.get())
+
+
+def coherent_math_gpu_3det(pool0, pool1, pool2, gidx0, gidx1, gidx2, proj_flat,
+                           tlab, null_min, null_grad, null_step):
+    """3-detector analogue of :func:`coherent_math_gpu`: fused gather +
+    coincident/coherent/null/reweight over a 3-detector network on device.
+
+    Parameters
+    ----------
+    pool0, pool1, pool2 : pycuda GPUArray
+        The three detectors' tile SNR pools (out_pool, complex64, K*L contiguous).
+    gidx0, gidx1, gidx2 : np.ndarray (int32)
+        Global gather indices into pool0/pool1/pool2 (``tlab*L + det_frame``).
+    proj_flat : np.ndarray (float32)
+        Per-template projection matrices, shape (K, 9) row-major, flattened.
+    tlab : np.ndarray (int32)
+        Template id per flat trigger.
+    null_min, null_grad, null_step : float
+        Null down-weighting parameters (for the on-device reweight).
+
+    Returns
+    -------
+    (s0, s1, s2, rho_coinc, rho_coh, null, reweighted) : host numpy arrays
+        s0/s1/s2 complex64 (the gathered per-detector SNRs); the rest float32.
+    """
+    import pycuda.gpuarray as gpuarray
+    n = gidx0.size
+    g0 = gpuarray.to_gpu(np.ascontiguousarray(gidx0, dtype=np.int32))
+    g1 = gpuarray.to_gpu(np.ascontiguousarray(gidx1, dtype=np.int32))
+    g2 = gpuarray.to_gpu(np.ascontiguousarray(gidx2, dtype=np.int32))
+    pj = gpuarray.to_gpu(np.ascontiguousarray(proj_flat, dtype=np.float32))
+    tl = gpuarray.to_gpu(np.ascontiguousarray(tlab, dtype=np.int32))
+    rho_coinc = gpuarray.empty(n, dtype=np.float32)
+    rho_coh = gpuarray.empty(n, dtype=np.float32)
+    out_null = gpuarray.empty(n, dtype=np.float32)
+    out_rew = gpuarray.empty(n, dtype=np.float32)
+    out_s0 = gpuarray.empty(n, dtype=np.complex64)
+    out_s1 = gpuarray.empty(n, dtype=np.complex64)
+    out_s2 = gpuarray.empty(n, dtype=np.complex64)
+    # range=slice(0, n): size the launch from the n coincident triggers, NOT from
+    # the (K*L) SNR pools that appear first in the arg list (see coherent_math_gpu).
+    _get_coh_math_kernel_3det()(pool0, pool1, pool2, g0, g1, g2, pj, tl,
+                                np.float32(null_min), np.float32(null_grad),
+                                np.float32(null_step),
+                                rho_coinc, rho_coh, out_null, out_rew,
+                                out_s0, out_s1, out_s2,
+                                range=slice(0, n, 1))
+    return (out_s0.get(), out_s1.get(), out_s2.get(), rho_coinc.get(),
+            rho_coh.get(), out_null.get(), out_rew.get())
 
 
 def accumulate_and_cluster(cum, seg, cluster_window, instruments):
@@ -588,30 +706,36 @@ def coherent_tile_segment(
         det_frame_flat[ifo] = (
             (coinc_idx_flat + time_delay_idx_slide[ifo]) % wraparound[ifo])
     reweighted = None  # set by the GPU path (kernel); computed on host otherwise
-    if device_pools is not None and projection == 'standard' and nifo == 2:
+    if device_pools is not None and projection == 'standard' and nifo in (2, 3):
         # --- GPU path: fused gather + coincident/coherent/null/reweight ----
-        # 2-detector only: the kernel has two fixed SNR pools and the 2x2
-        # 'standard' bilinear. nifo in {1,3} fall through to the host math below.
-        # One device kernel does the memory-bound bilinear + |.|^2 + null +
-        # reweight over the coincident triggers (the host coherent math's
-        # dominant cost); only the threshold cuts + the scatter stay on the host.
+        # 2- or 3-detector: one device kernel does the memory-bound bilinear +
+        # |.|^2 + null + reweight over the coincident triggers (the host coherent
+        # math's dominant cost); only the threshold cuts + the scatter stay on the
+        # host. nifo == 1 (no projection) falls through to the host math below.
         # float32 there -> ~1e-5 vs the host path (Gate A spec; matches the
         # existing FIR-CUDA-vs-CPU agreement). The coincident/coherent/null cut
         # cascade collapses to one AND mask because every scalar is computed for
         # all triggers up front -- equivalent to the serial cascade (a trigger
         # survives iff rho_coinc>thr AND rho_coh>thr AND it passes the null cut).
         _ts = _cbtic()
-        i0, i1 = instruments[0], instruments[1]
-        gidx0 = (tlab * pool_len + det_frame_flat[i0]).astype(np.int32)
-        gidx1 = (tlab * pool_len + det_frame_flat[i1]).astype(np.int32)
+        gidx = [(tlab * pool_len + det_frame_flat[ifo]).astype(np.int32)
+                for ifo in instruments]
         proj_flat = build_projection_matrices(
             f_plus, f_cross, sigma_k, instruments,
-            projection='standard').reshape(K, 4)
-        s0h, s1h, rho_coinc, rho_coh, null, reweighted = coherent_math_gpu(
-            device_pools[i0], device_pools[i1], gidx0, gidx1, proj_flat, tlab,
-            null_min, null_grad, null_step)
-        snr_flat[0] = s0h
-        snr_flat[1] = s1h
+            projection='standard').reshape(K, nifo * nifo)
+        if nifo == 2:
+            s_h0, s_h1, rho_coinc, rho_coh, null, reweighted = coherent_math_gpu(
+                device_pools[instruments[0]], device_pools[instruments[1]],
+                gidx[0], gidx[1], proj_flat, tlab,
+                null_min, null_grad, null_step)
+            snr_flat[0], snr_flat[1] = s_h0, s_h1
+        else:  # nifo == 3
+            (s_h0, s_h1, s_h2, rho_coinc, rho_coh, null,
+             reweighted) = coherent_math_gpu_3det(
+                device_pools[instruments[0]], device_pools[instruments[1]],
+                device_pools[instruments[2]], gidx[0], gidx[1], gidx[2],
+                proj_flat, tlab, null_min, null_grad, null_step)
+            snr_flat[0], snr_flat[1], snr_flat[2] = s_h0, s_h1, s_h2
         _cbtoc('cb_gpu_math', _ts)
         _ts = _cbtic()
         mask = (rho_coinc > coinc_threshold) & (rho_coh > coinc_threshold)
