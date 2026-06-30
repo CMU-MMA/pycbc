@@ -10,7 +10,7 @@ from collections import defaultdict
 import pycbc
 import pycbc.psd
 import scipy.linalg
-from pycbc.filter import match, overlap, sigma
+from pycbc.filter import match, overlap, sigma, matched_filter_core
 from pycbc.waveform.bank import FilterBank
 from pycbc.types import TimeSeries, FrequencySeries
 
@@ -151,18 +151,37 @@ def process_template(i):
     """
     h_fine = g_fine_bank[i].copy()
 
+    # Per-fine-template time-domain autocorrelation for the cheap auto-chi-square
+    # veto (Nitz 2017), precomputed once here with the bank PSD and stored in the
+    # ratio bank (the search then needs NO per-template FFT). This is exactly the
+    # autocorrelation SingleDetAutoChisq builds at search time:
+    # matched_filter_core(h, h, psd) normalized to 1 at lag 0. We keep only the
+    # lag window [-L, L] the auto-chi-square indexes (acorr_win[L+lag]); the
+    # search requires stride*num_points <= L. NOTE: like the stored sigmas/ratios,
+    # this uses the bank PSD, so it is a (gross-shape-preserving) approximation of
+    # the search-PSD autocorrelation -- fine for a morphology veto.
+    L = int(g_args.autocorr_length)
+    if L > 0:
+        Pt, _, _ = matched_filter_core(h_fine, h_fine, psd=g_psd,
+                                       low_frequency_cutoff=g_args.f_low)
+        Pt = Pt.numpy()
+        Pt = Pt / Pt[0]
+        acorr_win = np.concatenate([Pt[-L:], Pt[:L + 1]]).astype(np.complex64)
+    else:
+        acorr_win = np.zeros(0, dtype=np.complex64)
+
     matches = []
     for c_idx, h_ref in enumerate(g_coarse_waveforms):
         m, _ = match(h_fine, h_ref, psd=g_psd, low_frequency_cutoff=g_args.f_low)
         matches.append(m)
-    
+
     matches = np.array(matches)
     morder = np.argsort(matches)[::-1]
     msearch = morder[:g_args.search_depth]
 
     current_taps = g_args.n_taps
-    
-    best = (i, -1, -1, -1, -1)
+
+    best = (i, -1, -1, -1, -1, None)
     while current_taps <= g_args.max_taps:
         round_matches = []
         for c_idx in msearch:
@@ -240,7 +259,7 @@ def process_template(i):
         tnum = int(max(1, len(round_matches) * 0.8))
         msearch = msearch[top[:tnum]]
         current_taps += g_args.tap_step
-    return best
+    return best + (acorr_win,)
 
 # --- 4. MAIN PROCESS ---
 def main():
@@ -262,6 +281,13 @@ def main():
     parser.add_argument('--decimation-factor', default=1, type=int, dest='dec_factor')
     parser.add_argument('--search-depth', default=3, type=int,
                         help="Number of coarse templates to check for a good FIR representation")
+    parser.add_argument('--autocorr-length', default=256, type=int,
+                        help="Half-length (in samples, at the bank sample rate) "
+                             "of the per-fine-template autocorrelation window "
+                             "stored for the cheap auto-chi-square veto in "
+                             "pycbc_multi_inspiral_fir. The stored window covers "
+                             "lags [-L, L]; the search-time auto-chi-square needs "
+                             "stride*num-points <= L. 0 disables autocorr storage.")
     pycbc.psd.insert_psd_option_group(parser)
     args = parser.parse_args()
 
@@ -332,8 +358,10 @@ def main():
                                      postfix={"failed": 0}, file=sys.stderr)
 
             for result in results_iter:
-                i, coarse_match, c_idx, qa_match, final_taps_data, sigmas = result
-                all_results[i] = (coarse_match, c_idx, qa_match, final_taps_data, sigmas)
+                (i, coarse_match, c_idx, qa_match, final_taps_data, sigmas,
+                 acorr_win) = result
+                all_results[i] = (coarse_match, c_idx, qa_match, final_taps_data,
+                                  sigmas, acorr_win)
                 
                 is_fail = (c_idx == -1) or (qa_match < args.min_match)
                 if is_fail:
@@ -377,20 +405,30 @@ def main():
                                                   chunks=True, compression="gzip", compression_opts=4)
             dset_c_sigma = c_group.create_dataset('sigmas', (n_group, 3), dtype='float32',
                                                   chunks=True, compression="gzip", compression_opts=4)
+            # Per-fine-template autocorrelation window [-L, L] (complex) for the
+            # cheap auto-chi-square veto. Width is taken from the group's stored
+            # windows (all 2L+1 when --autocorr-length L > 0; the dataset is
+            # omitted entirely when L == 0).
+            acorr_w = results_list[0][5].shape[0] if results_list else 0
+            if acorr_w:
+                dset_acorr = c_group.create_dataset(
+                    'autocorr', (n_group, acorr_w), dtype='complex64',
+                    chunks=(1, acorr_w), compression="gzip", compression_opts=4)
 
-          
             for j, result in enumerate(results_list):
-                coarse_match, _, qa_match, final_taps_data, sigma, i = result
-                
+                coarse_match, _, qa_match, final_taps_data, sigma, acorr_win, i = result
+
                 taps_padded = np.zeros(k_max_group, dtype=np.float32)
                 taps_padded[:len(final_taps_data)] = final_taps_data.astype(np.float32)
-                
+
                 dset_taps[j, :] = taps_padded
                 dset_actual[j] = len(final_taps_data)
                 dset_fine_idx[j] = i
                 dset_match[j] = qa_match
                 dset_c_match[j] = coarse_match
                 dset_c_sigma[j] = sigma
+                if acorr_w:
+                    dset_acorr[j, :] = acorr_win
             tap_counts.append(dset_actual[:])
                 
         logging.info(f"Done. Saved to {args.output_file}")

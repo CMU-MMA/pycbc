@@ -1260,7 +1260,45 @@ class RatioFilterBank(FilterBank):
                 # value. The reconstrcuted should already be close, but
                 # this accounts for potential minor variance between the
                 # reconstructed and the original in amplitude
-                self.sigma_sigma_rescale[fine_indices] = target_sigma / ref_sigma     
+                self.sigma_sigma_rescale[fine_indices] = target_sigma / ref_sigma
+
+    def setup_autocorr(self):
+        """Load the per-fine-template autocorrelation windows (for the cheap
+        auto-chi-square veto in pycbc_multi_inspiral_fir) into one array indexed
+        by fine-template id.
+
+        Each row is the time-domain template autocorrelation over lags [-L, L]
+        (complex64, normalised to 1 at lag 0) as written by ``pycbc_fir_bank``;
+        the centre column (index L == ``self.autocorr_half_len``) is lag 0. If
+        the bank was built with ``--autocorr-length 0`` no 'autocorr' dataset is
+        present, and ``self.autocorr`` stays None (the veto then falls back).
+        """
+        self.autocorr_half_len = None
+        self.autocorr = None
+        width = None
+        for coarse_id in self.coarse_indices:
+            c_group = self.fir_group[str(coarse_id)]
+            if 'autocorr' not in c_group:
+                continue
+            if width is None:
+                width = c_group['autocorr'].shape[1]
+                self.autocorr = np.zeros((len(self.table), width),
+                                         dtype=np.complex64)
+            fine_indices = c_group['fine_bank_index'][:]
+            if len(fine_indices):
+                self.autocorr[fine_indices] = c_group['autocorr'][:]
+        if width is not None:
+            self.autocorr_half_len = (width - 1) // 2
+
+    def get_autocorr(self, indices):
+        """Stored autocorrelation window(s) for the given fine-template
+        index/indices (shape ``(..., 2L+1)`` complex64), or None if the bank
+        carries no autocorrelation (built with ``--autocorr-length 0``)."""
+        if not hasattr(self, 'autocorr'):
+            self.setup_autocorr()
+        if self.autocorr is None:
+            return None
+        return self.autocorr[indices]
 
     def snr_rescale(self, indices, method='mchirp'):
         """ Get the SNR normalization factor for templates in the bank

@@ -37,11 +37,18 @@ Method: Nitz, Kacanja & Soni 2026 (arXiv:2601.18835). Coherent statistic:
 Harry & Fairhurst 2011 (arXiv:1012.4939); Williamson et al. 2014
 (arXiv:1410.6042).
 
-NOTE (Phase 1, CPU): the chi-square based vetoes (power, bank, auto) are
-stubbed to zero here -- the FIR engine does not yet reproduce the per-detector
-correlation vector the power chi-square needs. The coherent/coincident/null
-SNR machinery (the correctness gate against brute force) is exact. Re-weighted
-SNR therefore reduces to coherent SNR.
+NOTE: the power chi-square signal-consistency veto is implemented exactly --
+``--chisq-bins`` activates it (matching ``pycbc_multi_inspiral`` semantics; the
+default of 0 leaves it off, reproducing the earlier Phase-1 behaviour). The FIR
+de-chirp reconstructs only each fine template's *total* SNR series, not the
+per-bin correlations the power chi-square needs, so the chi-square is computed
+the brute-force way (regenerate the fine template, match-filter it, evaluate
+``pycbc.vetoes.SingleDetPowerChisq``) but ONLY for the sparse trigger-bearing
+templates -- the de-chirp SNR sweep over the whole bank is untouched, so the FIR
+speedup is preserved (see ``pycbc.events.coherent_batch.power_chisq_at_triggers``).
+The bank and auto chi-square vetoes remain stubbed to zero. The
+coherent/coincident/null SNR machinery (the correctness gate against brute
+force) is exact.
 """
 
 import logging
@@ -138,7 +145,11 @@ parser.add_argument("--cluster-window", type=float, default=0,
 parser.add_argument("--bank-veto-bank-file", type=str,
                     help="(Unused in Phase 1.) Path to the bank-veto bank.")
 parser.add_argument("--chisq-bins", default=0,
-                    help="(Unused in Phase 1.)")
+                    help="Number of power chi-square frequency bins (an int, or "
+                         "an expression in the template parameters, exactly as "
+                         "pycbc_multi_inspiral). 0/unset disables the power "
+                         "chi-square veto (reweighted SNR then reduces to "
+                         "coherent SNR).")
 parser.add_argument("--autochi-number-points", type=int, default=0)
 parser.add_argument("--autochi-stride", type=int, default=0)
 parser.add_argument("--autochi-two-phase", action="store_true", default=False)
@@ -166,6 +177,16 @@ parser.add_argument("--sngl-snr-threshold", action="store", type=float,
                     default=4.0, metavar='THRESHOLD',
                     help="Single detector SNR threshold for trigger "
                          "generation (default: 4).")
+parser.add_argument("--newsnr-threshold", action="store", type=float,
+                    default=0.0, metavar='THRESHOLD',
+                    help="Discard coincident triggers whose chi-square- and "
+                         "null-reweighted network SNR is at or below this value "
+                         "BEFORE they are written. This is the cheap, tunable "
+                         "cutoff that removes the sub-solar V1/line saturation "
+                         "(huge auto-chi-square -> tiny reweighted SNR) while "
+                         "keeping real chirps. 0 (default) disables the cut, "
+                         "reproducing the previous behaviour. Pair with the "
+                         "--autochi-* options (cheap auto-chi-square veto).")
 parser.add_argument("--chisq-index", action="store", type=float, default=6.0,
                     help="chisq-index (q) for reweighting (default: 6).")
 parser.add_argument("--chisq-nhigh", action="store", type=float, default=2.0,
@@ -413,6 +434,28 @@ with ctx:
     # (matched_filter_core(..., psd=psd)), so segments are left as raw FD data
     # with an associated .psd.
 
+    # Power chi-square signal-consistency veto (Phase 2). Built once, exactly as
+    # pycbc_multi_inspiral; --chisq-bins == 0 leaves power_chisq_obj.do False, so
+    # the chi-square stays the Phase-1 zero stub. When on, the chi-square is
+    # computed only for trigger-bearing templates (cohb.power_chisq_at_triggers),
+    # so the de-chirp speedup is preserved. Bank/auto chi-square stay stubbed.
+    power_chisq_obj = vetoes.SingleDetPowerChisq(args.chisq_bins)
+    # Cheap auto-chi-square veto (Nitz 2017): the production signal-consistency
+    # veto on saturated data. Unlike the exact power chi-square it needs NO
+    # search-time FFT -- it tests the reconstructed SNR series' shape against the
+    # template autocorrelation precomputed and stored in the ratio bank
+    # (--autocorr-length at bank build). Enabled when both auto-chi-square knobs
+    # are set; if the bank carries no autocorrelation the driver warns and falls
+    # back. When active it (not the power chi-square) drives the SNR reweight;
+    # --chisq-bins power chi-square stays available as the exact reference.
+    auto_chisq_on = (int(args.autochi_number_points or 0) > 0
+                     and int(args.autochi_stride or 0) > 0)
+    auto_cfg = dict(stride=args.autochi_stride,
+                    num_points=args.autochi_number_points,
+                    oneside=args.autochi_onesided,
+                    twophase=args.autochi_two_phase,
+                    maxvalued=args.autochi_max_valued)
+
     # Output column/type templates for EventManagerCoherent (shard-independent;
     # the manager itself, the bank and the engines are created per shard in the
     # filtering loop below).
@@ -539,6 +582,9 @@ with ctx:
         sigmasq = {ifo: ref_cache[(0, ifo)][2] * sig_rescale ** 2
                    for ifo in args.instruments}
         event_mgr.new_template(tmplt=template_params, sigmasq=sigmasq)
+        # Regenerated fine template for the power chi-square, materialised lazily
+        # on the first coincidence (templates with no trigger never pay for it).
+        htilde = None
 
         for s_num in range(n_seg):
             stilde = {ifo: segments[ifo][s_num] for ifo in args.instruments}
@@ -731,17 +777,68 @@ with ctx:
                         num_events = (
                             len(coinc_idx) if nifo == 1 else len(rho_coh)
                         )
-                        # Phase 1: chi-square vetoes stubbed to zero.
-                        chisq = {
-                            ifo: np.zeros(num_events, dtype=np.float32)
-                            for ifo in args.instruments
-                        }
-                        chisq_dof = {
-                            ifo: np.ones(num_events, dtype=np.int32)
-                            for ifo in args.instruments
-                        }
-                        network_chisq_dict = coh.network_chisq(
-                            chisq, chisq_dof, coherent_ifo_trigs)
+                        # Per-detector power chi-square (exact, lazy). Computed
+                        # on the regenerated fine template only for these
+                        # trigger-bearing templates; falls back to the zero stub
+                        # when --chisq-bins is 0 (power_chisq_obj.do is False).
+                        if power_chisq_obj.do:
+                            if htilde is None:
+                                htilde = bank[global_id]
+                            chisq = {}
+                            chisq_dof = {}
+                            for ifo in args.instruments:
+                                idx_full = (coinc_idx_det_frame[ifo]
+                                            + stilde[ifo].analyze.start)
+                                chisq[ifo], chisq_dof[ifo] = \
+                                    cohb.power_chisq_at_triggers(
+                                        power_chisq_obj, htilde, stilde[ifo],
+                                        stilde[ifo].psd, flow, idx_full)
+                        else:
+                            chisq = {
+                                ifo: np.zeros(num_events, dtype=np.float32)
+                                for ifo in args.instruments
+                            }
+                            chisq_dof = {
+                                ifo: np.ones(num_events, dtype=np.int32)
+                                for ifo in args.instruments
+                            }
+                        # Cheap auto-chi-square veto from the reconstructed SNR
+                        # series + the bank-stored autocorrelation (no FFT).
+                        acorr = (bank.get_autocorr(global_id)
+                                 if auto_chisq_on else None)
+                        auto_on = acorr is not None and len(acorr)
+                        if auto_on:
+                            auto_chisq = {}
+                            auto_chisq_dof = {}
+                            for ifo in args.instruments:
+                                auto_chisq[ifo], auto_chisq_dof[ifo] = \
+                                    cohb.auto_chisq_at_triggers(
+                                        snr_dict[ifo], acorr,
+                                        coinc_idx_det_frame[ifo],
+                                        auto_cfg['stride'],
+                                        auto_cfg['num_points'],
+                                        oneside=auto_cfg['oneside'],
+                                        twophase=auto_cfg['twophase'],
+                                        maxvalued=auto_cfg['maxvalued'])
+                        else:
+                            auto_chisq = {
+                                ifo: np.zeros(num_events, dtype=np.float32)
+                                for ifo in args.instruments
+                            }
+                            auto_chisq_dof = {
+                                ifo: np.ones(num_events, dtype=np.int32)
+                                for ifo in args.instruments
+                            }
+                        # The reweight uses the auto-chi-square when it is active
+                        # (the cheap production veto); otherwise the power
+                        # chi-square. Both per-detector columns are stored either
+                        # way; my_network_chisq is the one that fed the reweight.
+                        if auto_on:
+                            network_chisq_dict = coh.network_chisq(
+                                auto_chisq, auto_chisq_dof, coherent_ifo_trigs)
+                        else:
+                            network_chisq_dict = coh.network_chisq(
+                                chisq, chisq_dof, coherent_ifo_trigs)
                         if nifo > 1:
                             reweighted_snr = ranking.newsnr(
                                 rho_coh, network_chisq_dict,
@@ -759,6 +856,37 @@ with ctx:
                             reweighted_snr = ranking.newsnr(
                                 rho_sngl, network_chisq_dict,
                                 q=args.chisq_index, n=args.chisq_nhigh)
+                        # Tunable cut: drop triggers whose reweighted (network)
+                        # SNR is at or below the threshold BEFORE they are
+                        # written -- this is what collapses the V1/line
+                        # saturation (huge auto-chi-square -> tiny reweighted SNR)
+                        # to a sane volume. 0 disables (no cut).
+                        if args.newsnr_threshold > 0:
+                            keep = reweighted_snr > args.newsnr_threshold
+                            if not keep.any():
+                                _toc('coh_chisqrw', _ct)
+                                continue
+                            coinc_idx = coinc_idx[keep]
+                            reweighted_snr = reweighted_snr[keep]
+                            network_chisq_dict = network_chisq_dict[keep]
+                            coinc_idx_det_frame = {
+                                ifo: coinc_idx_det_frame[ifo][keep]
+                                for ifo in args.instruments}
+                            coherent_ifo_trigs = {
+                                ifo: coherent_ifo_trigs[ifo][keep]
+                                for ifo in args.instruments}
+                            chisq = {ifo: chisq[ifo][keep]
+                                     for ifo in args.instruments}
+                            chisq_dof = {ifo: chisq_dof[ifo][keep]
+                                         for ifo in args.instruments}
+                            auto_chisq = {ifo: auto_chisq[ifo][keep]
+                                          for ifo in args.instruments}
+                            auto_chisq_dof = {ifo: auto_chisq_dof[ifo][keep]
+                                              for ifo in args.instruments}
+                            if nifo > 1:
+                                rho_coh = rho_coh[keep]
+                                null = null[keep]
+                            num_events = len(coinc_idx)
                         _toc('coh_chisqrw', _ct)
                         _ct = _tic()
                         for ifo in args.instruments:
@@ -766,10 +894,8 @@ with ctx:
                                 num_events, dtype=np.float32)
                             ifo_out_vals['bank_chisq_dof'] = np.ones(
                                 num_events, dtype=np.int32)
-                            ifo_out_vals['auto_chisq'] = np.zeros(
-                                num_events, dtype=np.float32)
-                            ifo_out_vals['auto_chisq_dof'] = np.ones(
-                                num_events, dtype=np.int32)
+                            ifo_out_vals['auto_chisq'] = auto_chisq[ifo]
+                            ifo_out_vals['auto_chisq_dof'] = auto_chisq_dof[ifo]
                             ifo_out_vals['chisq'] = chisq[ifo]
                             ifo_out_vals['chisq_dof'] = chisq_dof[ifo]
                             ifo_out_vals['time_index'] = (
@@ -852,6 +978,22 @@ with ctx:
     # already resident for nifo == 3 -- no extra host->device transfer.
     _coh_gpu = (_coh_batch and nifo in (2, 3) and args.projection == 'standard'
                 and os.environ.get("MIFIR_COH_GPU", "1") != "0")
+    # Coherent-SNR pre-cut: drop coincident triggers with rho_coh <=
+    # --newsnr-threshold BEFORE the auto-chi-square. Bit-identical (reweighted <=
+    # rho_coh, so they would be cut by --newsnr-threshold anyway) but skips the
+    # dominant per-shard cost on saturated data -- the auto-chi-square otherwise
+    # ran on every coincidence-survivor. Default on whenever --newsnr-threshold is
+    # set; MIFIR_RHOCOH_PRECUT=0 disables it (perf A/B only).
+    _rhocoh_precut = (args.newsnr_threshold
+                      if os.environ.get("MIFIR_RHOCOH_PRECUT", "1") != "0"
+                      else 0.0)
+    # Pre-cluster on rho_coh before the auto-chi-square (MIFIR_PRECLUSTER=1, OFF
+    # by default): keep one loudest-rho_coh trigger per cluster window per
+    # template, so the auto-chi-square + reweight run on ~one candidate per window
+    # instead of every coincident sample. NOT bit-identical (the final cluster
+    # ranks on the reweighted SNR) -- gated on event recovery + loud-trigger
+    # preservation, not exact identity.
+    _precluster_on = os.environ.get("MIFIR_PRECLUSTER", "0") != "0"
     if on_cuda:
         if _coh_batch:
             logging.info("Coherent combine: BATCHED across the fine-template "
@@ -887,6 +1029,33 @@ with ctx:
               for ifo in args.instruments}
         fc = {ifo: antenna_pattern[ifo][position_index][1]
               for ifo in args.instruments}
+
+        # Cheap auto-chi-square config for this tile (the per-template stored
+        # autocorrelation windows + the auto-chi-square settings). None unless
+        # the veto is enabled AND the bank carries autocorrelations; passed to
+        # coherent_tile_segment, which returns per-detector auto-chi-square for
+        # the survivors (no FFT). Same for every segment of the tile.
+        auto_cfg_tile = None
+        if auto_chisq_on:
+            _acorr_tile = bank.get_autocorr(fine_indices[a:a + k_tile])
+            if _acorr_tile is not None and _acorr_tile.shape[1] > 0:
+                auto_cfg_tile = dict(autocorr=_acorr_tile, **auto_cfg)
+
+        # Per-template clustering window (samples) for the optional pre-cluster on
+        # rho_coh -- the SAME window the final per-template clustering uses, so the
+        # final cluster sees ~one candidate per window. Constant for the 'window'
+        # method, per-template (chirp_length) for the 'template' method.
+        precluster_window_k = None
+        if _precluster_on:
+            if args.cluster_method == "window":
+                precluster_window_k = np.full(
+                    k_tile, int(args.cluster_window * sample_rate),
+                    dtype=np.int64)
+            else:  # 'template': per-template chirp-length window
+                precluster_window_k = np.array(
+                    [int(bank.table[int(fine_indices[a + ki])].chirp_length
+                         * sample_rate) for ki in range(k_tile)],
+                    dtype=np.int64)
 
         # --- One batched coherent pass per segment -----------------------
         _t0 = time.time()
@@ -934,7 +1103,9 @@ with ctx:
                 args.nifo_sngl_snr_threshold, args.coinc_threshold,
                 args.projection, args.do_null_cut, args.null_min,
                 args.null_grad, args.null_step, args.chisq_index,
-                args.chisq_nhigh, device_pools=dpools, pool_len=Ls)
+                args.chisq_nhigh, device_pools=dpools, pool_len=Ls,
+                auto_chisq_cfg=auto_cfg_tile, newsnr_precut=_rhocoh_precut,
+                precluster_window_k=precluster_window_k)
         _prof['coherent'] += time.time() - _t0
 
         # --- Per-template EventManager bookkeeping (mirrors process_template) -
@@ -960,6 +1131,10 @@ with ctx:
             # independent clustering do NOT match -- FindChirp is path-dependent),
             # so we add the survivors once and skip the EventManager cluster.
             cum = None
+            # Regenerated fine template for the power chi-square, materialised
+            # lazily on the first trigger-bearing segment (untriggered templates
+            # never pay for it).
+            htilde = None
             _t0 = time.time()
             for s_num in range(n_seg):
                 stilde = {ifo: segments[ifo][s_num]
@@ -979,6 +1154,81 @@ with ctx:
                 ev = seg_events[s_num][ki]
                 if ev is None:
                     continue
+                # Per-detector chi-square + reweight, recomputed on the host
+                # BEFORE clustering (the on-device coherent kernel emitted a
+                # chi-square == 0 reweighted SNR). The cheap auto-chi-square
+                # (computed in coherent_tile_segment, no FFT) is the production
+                # veto and drives the reweight when present; otherwise the exact
+                # power chi-square (--chisq-bins) if enabled, else neither. Both
+                # per-detector columns are carried for the output.
+                m = ev['num_events']
+                auto_on = 'auto_chisq' in ev
+                if auto_on:
+                    auto_chisq = ev['auto_chisq']
+                    auto_chisq_dof = ev['auto_chisq_dof']
+                else:
+                    auto_chisq = {ifo: np.zeros(m, dtype=np.float32)
+                                  for ifo in args.instruments}
+                    auto_chisq_dof = {ifo: np.ones(m, dtype=np.int32)
+                                      for ifo in args.instruments}
+                if power_chisq_obj.do:
+                    if htilde is None:
+                        htilde = bank[global_id]
+                    chisq = {}
+                    chisq_dof = {}
+                    for ifo in args.instruments:
+                        idx_full = (ev['coinc_idx_det_frame'][ifo]
+                                    + stilde[ifo].analyze.start)
+                        chisq[ifo], chisq_dof[ifo] = \
+                            cohb.power_chisq_at_triggers(
+                                power_chisq_obj, htilde, stilde[ifo],
+                                stilde[ifo].psd, flow, idx_full)
+                else:
+                    chisq = {ifo: np.zeros(m, dtype=np.float32)
+                             for ifo in args.instruments}
+                    chisq_dof = {ifo: np.ones(m, dtype=np.int32)
+                                 for ifo in args.instruments}
+                if auto_on or power_chisq_obj.do:
+                    _which = (auto_chisq, auto_chisq_dof) if auto_on \
+                        else (chisq, chisq_dof)
+                    net_chisq = coh.network_chisq(
+                        _which[0], _which[1], ev['coherent_ifo_trigs'])
+                    rew = ranking.newsnr(ev['rho_coh'], net_chisq,
+                                         q=args.chisq_index, n=args.chisq_nhigh)
+                    if nifo > 1:
+                        rew = coh.reweight_snr_by_null(
+                            rew, ev['null'], ev['rho_coh'],
+                            null_min=args.null_min, null_grad=args.null_grad,
+                            null_step=args.null_step)
+                    ev['network_chisq'] = np.real(net_chisq)
+                    ev['reweighted_snr'] = rew
+                # Tunable cut BEFORE the write: drop triggers whose reweighted
+                # network SNR is at or below --newsnr-threshold (the saturated
+                # ones, with huge chi-square), so the volume never explodes.
+                if args.newsnr_threshold > 0:
+                    keep = ev['reweighted_snr'] > args.newsnr_threshold
+                    if not keep.any():
+                        continue
+                    if not keep.all():
+                        ev['coinc_idx'] = ev['coinc_idx'][keep]
+                        ev['rho_coh'] = ev['rho_coh'][keep]
+                        ev['null'] = ev['null'][keep]
+                        ev['reweighted_snr'] = ev['reweighted_snr'][keep]
+                        ev['network_chisq'] = ev['network_chisq'][keep]
+                        ev['coinc_idx_det_frame'] = {
+                            ifo: ev['coinc_idx_det_frame'][ifo][keep]
+                            for ifo in args.instruments}
+                        ev['coherent_ifo_trigs'] = {
+                            ifo: ev['coherent_ifo_trigs'][ifo][keep]
+                            for ifo in args.instruments}
+                        chisq = {ifo: chisq[ifo][keep]
+                                 for ifo in args.instruments}
+                        chisq_dof = {ifo: chisq_dof[ifo][keep]
+                                     for ifo in args.instruments}
+                        auto_chisq = {ifo: auto_chisq[ifo][keep]
+                                      for ifo in args.instruments}
+                        auto_chisq_dof = {ifo: auto_chisq_dof[ifo][keep]
+                                          for ifo in args.instruments}
                 # Per-segment events in their EventManager-stored form: absolute
                 # time indices (network = ifo0 frame), reweighted_snr cast to the
                 # stored float32 so the clustering rank matches bit-for-bit.
@@ -993,6 +1243,10 @@ with ctx:
                                  for ifo in args.instruments},
                     'ifo_snr': {ifo: ev['coherent_ifo_trigs'][ifo]
                                 for ifo in args.instruments},
+                    'chisq': chisq,
+                    'chisq_dof': chisq_dof,
+                    'auto_chisq': auto_chisq,
+                    'auto_chisq_dof': auto_chisq_dof,
                 }
                 cum = cohb.accumulate_and_cluster(
                     cum, seg, cluster_window, args.instruments)
@@ -1009,14 +1263,12 @@ with ctx:
                         num_events, dtype=np.float32)
                     ifo_out_vals['bank_chisq_dof'] = np.ones(
                         num_events, dtype=np.int32)
-                    ifo_out_vals['auto_chisq'] = np.zeros(
-                        num_events, dtype=np.float32)
-                    ifo_out_vals['auto_chisq_dof'] = np.ones(
-                        num_events, dtype=np.int32)
-                    ifo_out_vals['chisq'] = np.zeros(
-                        num_events, dtype=np.float32)
-                    ifo_out_vals['chisq_dof'] = np.ones(
-                        num_events, dtype=np.int32)
+                    # Power + auto chi-square carried through clustering (zeros
+                    # for whichever veto is off; bank chi-square stays stubbed).
+                    ifo_out_vals['auto_chisq'] = cum['auto_chisq'][ifo]
+                    ifo_out_vals['auto_chisq_dof'] = cum['auto_chisq_dof'][ifo]
+                    ifo_out_vals['chisq'] = cum['chisq'][ifo]
+                    ifo_out_vals['chisq_dof'] = cum['chisq_dof'][ifo]
                     ifo_out_vals['time_index'] = cum['ifo_time'][ifo]
                     ifo_out_vals['snr'] = cum['ifo_snr'][ifo]
                     ifo_out_vals['ifo'] = [

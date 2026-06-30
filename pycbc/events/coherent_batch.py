@@ -46,6 +46,7 @@ import numpy as np
 from . import coherent as coh
 from . import ranking
 from .eventmgr import findchirp_cluster_over_window
+from ..filter.matchedfilter import matched_filter_core
 
 # Env-gated sub-step profiler for coherent_tile_segment (MIFIR_COH_PROFILE=1).
 # Accumulates into PROF; the driver logs it per shard. No-op (one branch) when
@@ -61,6 +62,207 @@ def _cbtic():
 def _cbtoc(key, t0):
     if _CB_PROFILE:
         PROF[key] = PROF.get(key, 0.0) + (time.time() - t0)
+
+
+def power_chisq_at_triggers(power_chisq_obj, htilde, stilde, psd, flow,
+                            indices_full):
+    """Exact, lazy power chi-squared for the FIR-de-chirped search.
+
+    The FIR de-chirp reconstructs only each fine template's *total* SNR series,
+    never the per-bin correlations the power chi-squared needs, so the chi-square
+    is computed here the brute-force way -- but ONLY for the sparse set of
+    trigger-bearing (template, segment, detector)s, so the FIR speedup (the
+    de-chirp SNR sweep over the whole bank) is untouched.
+
+    This reproduces ``pycbc_multi_inspiral``'s per-detector power chi-squared
+    bit-for-bit: match-filter the regenerated fine template against the (raw
+    frequency-domain) segment to recover the correlation vector ``corr`` and the
+    SNR normalisation ``norm``, then evaluate the standard
+    ``pycbc.vetoes.SingleDetPowerChisq.values`` at the trigger indices. The
+    segment is the raw FD data with its PSD supplied separately (the FIR driver's
+    convention), exactly what ``matched_filter_core(htilde, stilde, psd=psd)``
+    expects -- it overwhitens internally, so ``corr`` equals the brute search's
+    ``conj(htilde) * stilde_overwhitened``. The unnormalised SNR handed to the
+    chi-square is ``total_snr[indices_full]``, identical to the brute search's
+    ``snr_dict[ifo][needed] / norm`` (both are the matched filter's raw value at
+    the trigger). Cross-checked against the independent ``power_chisq`` FFT path
+    in ``test_multi_inspiral_fir.py::test_power_chisq_matches_brute``.
+
+    Parameters
+    ----------
+    power_chisq_obj : pycbc.vetoes.SingleDetPowerChisq
+        Built once from ``--chisq-bins``. When its veto is disabled
+        (``num_bins == 0``) this returns ``(zeros, ones)`` -- the Phase-1 stub,
+        so an unset ``--chisq-bins`` reproduces the old behaviour exactly.
+    htilde : pycbc.types.FrequencySeries
+        The regenerated fine template (``bank[global_id]``); carries the
+        ``f_lower``, ``end_idx``, ``approximant`` and ``params`` the chi-square
+        bins need (identical object type to the brute search's template).
+    stilde : pycbc.types.FrequencySeries
+        The raw frequency-domain data segment (NOT overwhitened).
+    psd : pycbc.types.FrequencySeries
+        The detector/segment PSD.
+    flow : float
+        Low-frequency cutoff (``args.low_frequency_cutoff``), matching the brute
+        ``MatchedFilterControl``. ``htilde`` is band-limited to
+        ``[f_lower, end_idx]``, so this only has to be at or below ``f_lower``.
+    indices_full : numpy.ndarray
+        Trigger sample indices in the FULL (un-sliced) segment frame
+        (analyze-frame index + ``stilde.analyze.start``), since the chi-square
+        indexes into the full-length correlation/SNR series.
+
+    Returns
+    -------
+    (chisq, chisq_dof) : (numpy.ndarray float32, numpy.ndarray int32)
+        Power chi-squared and its degrees of freedom (``2 * num_bins - 2``),
+        aligned with ``indices_full``.
+    """
+    indices_full = np.asarray(indices_full)
+    n = len(indices_full)
+    if not power_chisq_obj.do or n == 0:
+        return (np.zeros(n, dtype=np.float32), np.ones(n, dtype=np.int32))
+    _t0 = _cbtic()
+    total_snr, corr, norm = matched_filter_core(
+        htilde, stilde, psd=psd, low_frequency_cutoff=flow)
+    # Unnormalised SNR at the triggers == the brute search's snrv
+    # (snr_dict[ifo][needed] / norm); .numpy() pulls to host under CUDA, where
+    # shift_sum already returns a host array, so the chi-square arithmetic below
+    # is host-side regardless of scheme.
+    snr_unnorm = total_snr.numpy()[indices_full]
+    chisq, chisq_dof = power_chisq_obj.values(
+        corr, snr_unnorm, norm, psd, indices_full, htilde)
+    _cbtoc('cb_chisq', _t0)
+    return (np.asarray(chisq, dtype=np.float32),
+            np.asarray(chisq_dof, dtype=np.int32))
+
+
+def auto_chisq_offsets(stride, num_points, oneside):
+    """The strided lag offsets the auto-chi-square samples, matching
+    ``pycbc.vetoes.autochisq.autochisq_from_precomputed`` exactly: the points
+    ``{+/- stride, +/- 2*stride, ..., +/- stride*num_points}`` (lag 0 excluded),
+    restricted to one side if ``oneside`` is 'left'/'right'."""
+    start = -stride * num_points
+    end = stride * num_points + 1
+    if oneside == 'left':
+        return np.arange(start, 0, stride)
+    if oneside == 'right':
+        return np.arange(stride, end, stride)
+    return np.append(np.arange(start, 0, stride), np.arange(stride, end, stride))
+
+
+def auto_chisq_from_windows(sn_trig, corr_windows, hauto, oneside, twophase,
+                            num_points, maxvalued=False):
+    """Vectorised auto-chi-square from pre-gathered SNR windows + the template
+    autocorrelation at the sampled lags. Bit-faithful to
+    ``pycbc.vetoes.autochisq.autochisq_from_precomputed`` (same arithmetic, just
+    vectorised over triggers and reading a compact autocorrelation window instead
+    of a full-length series), so it reproduces the brute auto-chi-square.
+
+    Parameters
+    ----------
+    sn_trig : np.ndarray (complex), shape (T,)
+        The normalised complex SNR at each of the T triggers (sets the trigger
+        phase, exactly ``sn[ind]`` in the reference).
+    corr_windows : np.ndarray (complex), shape (T, P)
+        The normalised complex SNR at ``ind + offsets`` for each trigger -- the
+        reference's ``corr_sn[curr_achisq_idx_list]`` (for auto-chi-square
+        corr_sn == sn). P == len(offsets) from :func:`auto_chisq_offsets`.
+    hauto : np.ndarray (complex), shape (P,) or (T, P)
+        The template autocorrelation at the same offsets (``acorr_win[L+offsets]``).
+        Pass ``(P,)`` when all T triggers share one template (host path), or
+        ``(T, P)`` with one autocorrelation row per trigger when the triggers
+        span several templates (the batched path). Plain numpy broadcasting
+        handles both.
+    oneside, twophase, num_points, maxvalued
+        Auto-chi-square configuration (used for the offset/dof bookkeeping).
+
+    Returns
+    -------
+    (achisq, dof) : (np.ndarray float, int)
+        Per-trigger auto-chi-square and its degrees of freedom.
+    """
+    T = len(sn_trig)
+    if T == 0:
+        dof = num_points * (1 if oneside is not None else 2) * (2 if twophase else 1)
+        return np.zeros(0, dtype=np.float64), int(dof)
+    snrabs = np.abs(sn_trig)
+    cphi = (sn_trig.real / snrabs)[:, None]
+    sphi = (sn_trig.imag / snrabs)[:, None]
+    snr_ind = (sn_trig.real * cphi[:, 0] + sn_trig.imag * sphi[:, 0])[:, None]
+
+    # chisq_norm / hauto are (P,) [shared] or (T, P) [per-trigger]; both broadcast
+    # against the (T, P) data and the (T, 1) trigger SNR.
+    hauto_norm = hauto.real * hauto.real + hauto.imag * hauto.imag
+    chisq_norm = 1.0 - hauto_norm
+
+    z = corr_windows.real * cphi + corr_windows.imag * sphi
+    dz = z - hauto.real * snr_ind
+    contrib = dz * dz / chisq_norm
+    if twophase:
+        z2 = -corr_windows.real * sphi + corr_windows.imag * cphi
+        dz2 = z2 - hauto.imag * snr_ind
+        contrib = contrib + dz2 * dz2 / chisq_norm
+
+    achisq = contrib.max(axis=1) if maxvalued else contrib.sum(axis=1)
+    dof = num_points
+    if oneside is None:
+        dof *= 2
+    if twophase:
+        dof *= 2
+    return achisq, int(dof)
+
+
+def auto_chisq_at_triggers(sn, acorr_win, indices, stride, num_points,
+                           oneside=None, twophase=True, maxvalued=False):
+    """Cheap auto-chi-square veto for the FIR path, from the already-reconstructed
+    SNR series + the bank-stored template autocorrelation window -- **no
+    search-time FFT** (the autocorrelation was precomputed at bank build).
+
+    Builds the strided SNR windows from the full series ``sn`` (host numpy, with
+    periodic wrap) and calls :func:`auto_chisq_from_windows`. The GPU path can
+    instead gather the windows from the device SNR pool and call
+    ``auto_chisq_from_windows`` directly. Reproduces
+    ``pycbc.vetoes.autochisq.autochisq_from_precomputed`` (validated in
+    ``test_multi_inspiral_fir.py::test_auto_chisq_matches_brute``).
+
+    Parameters
+    ----------
+    sn : np.ndarray (complex)
+        The normalised complex SNR series (the de-chirp output for one
+        template/detector over the analyze slice).
+    acorr_win : np.ndarray (complex), shape (2L+1,)
+        The bank-stored autocorrelation window, lag 0 at the centre index L.
+    indices : np.ndarray (int)
+        Trigger sample indices into ``sn``.
+    stride, num_points, oneside, twophase, maxvalued
+        Auto-chi-square configuration. Requires ``stride*num_points <= L``.
+
+    Returns
+    -------
+    (achisq, dof) : (np.ndarray float32, np.ndarray int32)
+        Per-trigger auto-chi-square and a dof array aligned with ``indices``.
+    """
+    indices = np.asarray(indices)
+    n = len(indices)
+    L = (len(acorr_win) - 1) // 2
+    offsets = auto_chisq_offsets(stride, num_points, oneside)
+    if n == 0 or len(acorr_win) == 0:
+        dof = num_points * (1 if oneside is not None else 2) * (2 if twophase else 1)
+        return np.zeros(n, dtype=np.float32), np.full(n, dof, dtype=np.int32)
+    if stride * num_points > L:
+        raise ValueError(
+            f"auto-chi-square stride*num_points ({stride*num_points}) exceeds the "
+            f"stored autocorrelation half-length L={L}; rebuild the bank with a "
+            f"larger --autocorr-length or lower --autochi-* settings.")
+    Nsnr = len(sn)
+    sn_trig = sn[indices]
+    win_idx = (indices[:, None] + offsets[None, :]) % Nsnr
+    corr_windows = sn[win_idx]
+    hauto = acorr_win[L + offsets]
+    achisq, dof = auto_chisq_from_windows(
+        sn_trig, corr_windows, hauto, oneside, twophase, num_points, maxvalued)
+    return (np.asarray(achisq, dtype=np.float32),
+            np.full(n, dof, dtype=np.int32))
 
 
 _coh_math_kernel_cache = {}
@@ -324,7 +526,10 @@ def accumulate_and_cluster(cum, seg, cluster_window, instruments):
     cum : dict or None
         Running survivor set (None before the first segment). Keys: ``net_time``
         (int network time index), ``rew`` (float32 reweighted_snr), ``rho_coh``,
-        ``null``, ``net_chisq``, ``ifo_time`` (dict), ``ifo_snr`` (dict).
+        ``null``, ``net_chisq``, ``ifo_time`` (dict), ``ifo_snr`` (dict), and
+        optionally the per-detector ``chisq`` / ``chisq_dof`` dicts (carried only
+        if present in ``seg`` -- the FIR driver always supplies them so the
+        per-detector chi-square column survives clustering).
     seg : dict
         This segment's events, same keys as ``cum``.
     cluster_window : int
@@ -337,10 +542,15 @@ def accumulate_and_cluster(cum, seg, cluster_window, instruments):
     dict
         The updated (clustered) running survivor set.
     """
+    # Per-detector chi-square column groups carried (when present in seg) so
+    # they survive clustering aligned with the kept events: the power chi-square
+    # and the cheap auto-chi-square.
+    chisq_cols = [c for c in ('chisq', 'chisq_dof', 'auto_chisq',
+                              'auto_chisq_dof') if c in seg]
     if cum is None:
         cum = seg
     else:
-        cum = {
+        merged = {
             'net_time': np.concatenate([cum['net_time'], seg['net_time']]),
             'rew': np.concatenate([cum['rew'], seg['rew']]),
             'rho_coh': np.concatenate([cum['rho_coh'], seg['rho_coh']]),
@@ -353,12 +563,17 @@ def accumulate_and_cluster(cum, seg, cluster_window, instruments):
                                              seg['ifo_snr'][ifo]])
                         for ifo in instruments},
         }
+        for col in chisq_cols:
+            merged[col] = {ifo: np.concatenate([cum[col][ifo],
+                                                seg[col][ifo]])
+                           for ifo in instruments}
+        cum = merged
     if cluster_window > 0:
         ts = cum['net_time'].argsort()
         keep = findchirp_cluster_over_window(
             cum['net_time'][ts], cum['rew'][ts], cluster_window)
         surv = ts[keep]
-        cum = {
+        clustered = {
             'net_time': cum['net_time'][surv],
             'rew': cum['rew'][surv],
             'rho_coh': cum['rho_coh'][surv],
@@ -369,7 +584,72 @@ def accumulate_and_cluster(cum, seg, cluster_window, instruments):
             'ifo_snr': {ifo: cum['ifo_snr'][ifo][surv]
                         for ifo in instruments},
         }
+        for col in chisq_cols:
+            clustered[col] = {ifo: cum[col][ifo][surv]
+                              for ifo in instruments}
+        cum = clustered
     return cum
+
+
+def precluster_on_rho_coh(tlab, times, rho_coh, window_k, K):
+    """Per-template FindChirp pre-cluster on ``rho_coh``, returning a boolean keep
+    mask over the flat coincident-trigger axis.
+
+    Within each template's contiguous block of coincident triggers, keep only the
+    loudest-``rho_coh`` trigger per ``window_k[k]``-sample window (the same window
+    the final per-template clustering uses), measured in network/geocentric time
+    (``times`` == ``coinc_idx_flat``). This thins the survivor set BEFORE the
+    expensive auto-chi-square + the network reweight, so those run on ~one
+    candidate per window instead of every coincident sample.
+
+    NOT bit-identical: the final ``accumulate_and_cluster`` ranks on the
+    auto-chi-square-reweighted network SNR, whose per-window winner equals the
+    ``rho_coh`` winner for a clean signal (low auto-chi-square -> reweighted tracks
+    rho_coh) but can differ for a glitch (the loudest-rho_coh sample may have a
+    large auto-chi-square and lose to a cleaner neighbour). So this is
+    result-preserving to clustering tolerance, validated by event recovery and
+    loud-trigger preservation rather than exact identity. Opt-in
+    (``MIFIR_PRECLUSTER`` in the driver); off reproduces the exact path.
+
+    Parameters
+    ----------
+    tlab : np.ndarray (int)
+        Template id per flat trigger, sorted ascending (contiguous blocks).
+    times : np.ndarray (int)
+        Geocentric (network-frame) sample index per flat trigger.
+    rho_coh : np.ndarray (float)
+        Coherent SNR per flat trigger (the clustering rank).
+    window_k : np.ndarray (int)
+        Per-template clustering window in samples (length K). ``<= 0`` keeps a
+        template's block unclustered.
+    K : int
+        Number of templates in the tile.
+
+    Returns
+    -------
+    np.ndarray (bool)
+        Keep mask aligned with ``tlab``/``times``/``rho_coh``.
+    """
+    keep = np.zeros(len(tlab), dtype=bool)
+    bnd = np.searchsorted(tlab, np.arange(K + 1))
+    for k in range(K):
+        s0, s1 = bnd[k], bnd[k + 1]
+        if s1 == s0:
+            continue
+        w = int(window_k[k])
+        if w <= 0:
+            keep[s0:s1] = True
+            continue
+        t = times[s0:s1]
+        # findchirp_cluster_over_window is a forward greedy scan: it needs the
+        # times sorted ascending. The coincidence returns sorted positions, but
+        # sort defensively (cheap; blocks are small) and map the kept indices back.
+        order = np.argsort(t, kind='stable')
+        loc = findchirp_cluster_over_window(
+            t[order].astype(np.int32),
+            rho_coh[s0:s1][order].astype(np.float32), w)
+        keep[s0 + order[loc]] = True
+    return keep
 
 
 def coinc_indexes_2det(idx_dict, time_delay_idx, wraparound, instruments):
@@ -639,12 +919,244 @@ def _coherent_snr_flat(snr_flat, tlab, sigma_k, f_plus, f_cross, instruments,
     return rho_coh
 
 
+_gather_kernel_cache = {}
+
+
+def _get_gather_kernel():
+    """PyCUDA ElementwiseKernel: ``out[i] = pool[idx[i]]`` (complex64). Used to
+    pull the small strided SNR windows the auto-chi-square needs out of the
+    contiguous tile SNR pool, without copying any full per-template row."""
+    import pycbc.scheme
+    from pycuda.elementwise import ElementwiseKernel
+    key = id(pycbc.scheme.mgr.state)
+    krnl = _gather_kernel_cache.get(key)
+    if krnl is None:
+        krnl = ElementwiseKernel(
+            "pycuda::complex<float> *pool, int *idx, "
+            "pycuda::complex<float> *out",
+            "out[i] = pool[idx[i]];", "gather_complex")
+        _gather_kernel_cache[key] = krnl
+    return krnl
+
+
+def _gather_pool(pool, flat_idx):
+    """Gather ``pool[flat_idx]`` from a device SNR pool to a host complex64
+    array (the auto-chi-square window pull on the GPU path)."""
+    import pycuda.gpuarray as gpuarray
+    idx = gpuarray.to_gpu(np.ascontiguousarray(flat_idx, dtype=np.int32))
+    out = gpuarray.empty(idx.size, dtype=np.complex64)
+    _get_gather_kernel()(pool, idx, out, range=slice(0, idx.size, 1))
+    return out.get()
+
+
+_auto_chisq_kernel_cache = {}
+
+
+def _get_auto_chisq_kernel():
+    """PyCUDA ElementwiseKernel: the cheap auto-chi-square for one detector, fused
+    into a single device pass over the T surviving triggers.
+
+    For each trigger i it loops over the P sampled lags, gathers the detector's
+    SNR at ``tlab[i]*pool_len + (det_frame[i] + offset_p) mod wrap`` straight from
+    the contiguous tile SNR pool, and accumulates the (two-phase) chi-square
+    contribution against the template autocorrelation ``hauto[tlab[i], p]``. This
+    reproduces :func:`auto_chisq_from_windows` element-for-element (same float32
+    arithmetic, same per-lag terms; ``sum`` for the standard veto or ``fmaxf`` for
+    ``maxvalued``), so it agrees with the host path to ~1e-5 -- it is the
+    throughput twin of that function, not a different statistic. It replaces the
+    old gather-windows-to-host + numpy path (the dominant per-shard cost,
+    ``cb_autochisq``): nothing leaves the device but the (T,) result, and the
+    (T, P) window matrix is never materialised on the host.
+
+    The pool index is 64-bit (``long``) so it is safe when ``K*pool_len`` exceeds
+    2**31 (the int32 ``_gather_pool`` path is only correct below that).
+    """
+    import pycbc.scheme
+    from pycuda.elementwise import ElementwiseKernel
+    key = id(pycbc.scheme.mgr.state)
+    krnl = _auto_chisq_kernel_cache.get(key)
+    if krnl is None:
+        krnl = ElementwiseKernel(
+            "pycuda::complex<float> *pool, pycuda::complex<float> *sn_trig, "
+            "int *det_frame, int *tlab, int *offsets, "
+            "pycuda::complex<float> *hauto, int P, int pool_len, int wrap, "
+            "int twophase, int maxvalued, float *out_achisq",
+            "pycuda::complex<float> st = sn_trig[i]; "
+            "float snrabs = sqrtf(st.real()*st.real() + st.imag()*st.imag()); "
+            "float cphi = st.real()/snrabs, sphi = st.imag()/snrabs; "
+            "float snr_ind = st.real()*cphi + st.imag()*sphi; "
+            "int tl = tlab[i]; int df = det_frame[i]; "
+            "float acc = 0.0f; "
+            "for (int p = 0; p < P; p++) { "
+            "  int col = ((df + offsets[p]) % wrap + wrap) % wrap; "
+            "  pycuda::complex<float> c = pool[(long)tl * pool_len + col]; "
+            "  pycuda::complex<float> h = hauto[tl * P + p]; "
+            "  float cn = 1.0f - (h.real()*h.real() + h.imag()*h.imag()); "
+            "  float z = c.real()*cphi + c.imag()*sphi; "
+            "  float dz = z - h.real()*snr_ind; "
+            "  float contrib = dz*dz/cn; "
+            "  if (twophase) { "
+            "    float z2 = -c.real()*sphi + c.imag()*cphi; "
+            "    float dz2 = z2 - h.imag()*snr_ind; "
+            "    contrib += dz2*dz2/cn; "
+            "  } "
+            "  acc = maxvalued ? fmaxf(acc, contrib) : (acc + contrib); "
+            "} "
+            "out_achisq[i] = acc;",
+            "auto_chisq_tile_kernel")
+        _auto_chisq_kernel_cache[key] = krnl
+    return krnl
+
+
+def auto_chisq_gpu(pool, sn_trig, det_frame, tlab, offsets, hauto_k, pool_len,
+                   wrap, twophase, maxvalued):
+    """Run the fused per-detector auto-chi-square kernel on device.
+
+    Parameters
+    ----------
+    pool : pycuda GPUArray
+        The detector's tile SNR pool (out_pool, complex64, K*pool_len contiguous).
+    sn_trig : np.ndarray (complex64), shape (T,)
+        The trigger SNRs for this detector (``snr_flat[a]``).
+    det_frame : np.ndarray (int), shape (T,)
+        Per-trigger detector-frame sample index.
+    tlab : np.ndarray (int), shape (T,)
+        Template id per trigger.
+    offsets : np.ndarray (int), shape (P,)
+        The sampled auto-chi-square lag offsets.
+    hauto_k : np.ndarray (complex64), shape (K, P)
+        Template autocorrelation at the P offsets (one row per tile template).
+    pool_len, wrap : int
+        Pool row length / periodic wrap (equal for the FIR driver).
+    twophase, maxvalued : bool
+
+    Returns
+    -------
+    np.ndarray (float32), shape (T,)
+        Per-trigger auto-chi-square (the ``sum``/``max`` over lags).
+    """
+    import pycuda.gpuarray as gpuarray
+    T = len(sn_trig)
+    st = gpuarray.to_gpu(np.ascontiguousarray(sn_trig, dtype=np.complex64))
+    df = gpuarray.to_gpu(np.ascontiguousarray(det_frame, dtype=np.int32))
+    tl = gpuarray.to_gpu(np.ascontiguousarray(tlab, dtype=np.int32))
+    off = gpuarray.to_gpu(np.ascontiguousarray(offsets, dtype=np.int32))
+    ha = gpuarray.to_gpu(np.ascontiguousarray(hauto_k.reshape(-1),
+                                              dtype=np.complex64))
+    out = gpuarray.empty(T, dtype=np.float32)
+    # range=slice(0, T): size the launch from the T triggers, NOT the (K*pool_len)
+    # pool that appears first in the arg list (see coherent_math_gpu).
+    _get_auto_chisq_kernel()(
+        pool, st, df, tl, off, ha, np.int32(len(offsets)), np.int32(pool_len),
+        np.int32(wrap), np.int32(1 if twophase else 0),
+        np.int32(1 if maxvalued else 0), out, range=slice(0, T, 1))
+    return out.get()
+
+
+def auto_chisq_tile(instruments, tlab, snr_flat, det_frame_surv, wraparound,
+                    pool_len, device_pools, get_series, K, cfg):
+    """Auto-chi-square for every surviving coincident trigger of a tile, batched.
+
+    Gathers each survivor's strided SNR window (``cfg['stride']`` *
+    ``cfg['num_points']`` lags either side, exactly the lags the bank-stored
+    autocorrelation covers) and runs the vectorised :func:`auto_chisq_from_windows`
+    once per detector. On the GPU coherent path the windows are pulled from the
+    contiguous device pool with one :func:`_gather_pool` call per detector (no
+    full-row copy, preserving the on-device kernel's no-pull property); on the
+    host path they are read from each template's already-pulled series.
+
+    Parameters
+    ----------
+    instruments, tlab, snr_flat, det_frame_surv, wraparound, pool_len,
+    device_pools, get_series, K
+        The same survivor-stage quantities :func:`coherent_tile_segment` holds:
+        ``tlab`` (sorted template-id per survivor), ``snr_flat`` (nifo x Nsurv
+        gathered trigger SNRs == sn[ind]), ``det_frame_surv[ifo]`` (per-detector
+        survivor sample indices), and the SNR source (``device_pools`` for the GPU
+        path else ``get_series``).
+    cfg : dict
+        ``autocorr`` ((K, 2L+1) complex per-tile-template autocorrelation windows,
+        lag 0 at the centre), ``stride``, ``num_points``, ``oneside``,
+        ``twophase``, ``maxvalued``.
+
+    Returns
+    -------
+    (auto_flat, dof) : (np.ndarray (nifo, Nsurv) float32, int)
+        Per-detector auto-chi-square for every survivor, and the dof.
+    """
+    nifo = len(instruments)
+    nsurv = len(tlab)
+    offsets = auto_chisq_offsets(cfg['stride'], cfg['num_points'], cfg['oneside'])
+    autocorr = cfg['autocorr']
+    Lhalf = (autocorr.shape[1] - 1) // 2
+    if cfg['stride'] * cfg['num_points'] > Lhalf:
+        raise ValueError(
+            f"auto-chi-square stride*num_points ({cfg['stride']*cfg['num_points']}) "
+            f"exceeds the stored autocorrelation half-length L={Lhalf}; rebuild "
+            f"the bank with a larger --autocorr-length or lower --autochi-*.")
+    # dof matches auto_chisq_from_windows: num_points, x2 if both-sided, x2 if
+    # two-phase.
+    dof = cfg['num_points'] * (1 if cfg['oneside'] is not None else 2) * (
+        2 if cfg['twophase'] else 1)
+    # Fused on-device auto-chi-square: one kernel per detector gathers the lag
+    # windows straight from the tile SNR pool and reduces to the per-trigger
+    # chi-square, never materialising the (T, P) window matrix on the host (the
+    # old gather-to-host + numpy path was the dominant per-shard cost,
+    # cb_autochisq). Bit-faithful to auto_chisq_from_windows to ~1e-5 (float32).
+    # MIFIR_AUTOCHISQ_GPU=0 forces the legacy gather+host path (A/B parity).
+    _use_gpu_autochisq = (
+        device_pools is not None
+        and all(ifo in device_pools for ifo in instruments)
+        and os.environ.get("MIFIR_AUTOCHISQ_GPU", "1") != "0")
+    if _use_gpu_autochisq and nsurv:
+        hauto_k = np.ascontiguousarray(autocorr[:, Lhalf + offsets],
+                                       dtype=np.complex64)
+        auto_flat = np.empty((nifo, nsurv), dtype=np.float32)
+        for a, ifo in enumerate(instruments):
+            auto_flat[a] = auto_chisq_gpu(
+                device_pools[ifo], snr_flat[a], det_frame_surv[ifo], tlab,
+                offsets, hauto_k, pool_len, wraparound[ifo],
+                cfg['twophase'], cfg['maxvalued'])
+        return auto_flat, int(dof)
+
+    # --- Legacy path: gather windows (device->host or host series) + numpy -----
+    # Per-survivor autocorrelation rows at the sampled lags.
+    hauto = autocorr[tlab][:, Lhalf + offsets]
+    auto_flat = np.empty((nifo, nsurv), dtype=np.float32)
+    dof = None
+    # Survivors are grouped by template (tlab sorted, contiguous) -- block bounds
+    # for the host per-template gather.
+    ub = np.searchsorted(tlab, np.arange(K + 1))
+    for a, ifo in enumerate(instruments):
+        win_cols = ((det_frame_surv[ifo][:, None] + offsets[None, :])
+                    % wraparound[ifo])
+        if device_pools is not None and ifo in device_pools:
+            flat = (tlab[:, None].astype(np.int64) * pool_len
+                    + win_cols).reshape(-1)
+            corr_windows = _gather_pool(
+                device_pools[ifo], flat).reshape(nsurv, len(offsets))
+        else:
+            corr_windows = np.empty((nsurv, len(offsets)), dtype=np.complex64)
+            for k in range(K):
+                s0, s1 = ub[k], ub[k + 1]
+                if s1 == s0:
+                    continue
+                series = get_series(k, ifo)
+                corr_windows[s0:s1] = series[win_cols[s0:s1]]
+        achisq, dof = auto_chisq_from_windows(
+            snr_flat[a], corr_windows, hauto, cfg['oneside'], cfg['twophase'],
+            cfg['num_points'], cfg['maxvalued'])
+        auto_flat[a] = achisq
+    return auto_flat, int(dof)
+
+
 def coherent_tile_segment(
         instruments, idx_tile, get_series, sigma_k, f_plus, f_cross,
         time_delay_idx_window, time_delay_idx_slide, wraparound,
         nifo_sngl_snr_threshold, coinc_threshold, projection,
         do_null_cut, null_min, null_grad, null_step,
-        chisq_index, chisq_nhigh, device_pools=None, pool_len=None):
+        chisq_index, chisq_nhigh, device_pools=None, pool_len=None,
+        auto_chisq_cfg=None, newsnr_precut=0.0, precluster_window_k=None):
     """Batched coherent combine for one (segment, slide, sky position) over a
     tile of K fine templates. Supports 1-, 2- and 3-detector networks (the
     production directed search); raises for nifo not in {1,2,3} so the caller
@@ -691,6 +1203,29 @@ def coherent_tile_segment(
     projection : {'standard', 'left', 'right'}
     do_null_cut, null_min, null_grad, null_step, chisq_index, chisq_nhigh
         Null-cut / reweighting parameters (passed through unchanged).
+    newsnr_precut : float
+        A coherent-SNR floor applied to every coincident trigger BEFORE the
+        (expensive) auto-chi-square: triggers with ``rho_coh <= newsnr_precut``
+        are dropped here instead of after the auto-chi-square + network reweight.
+        This is **bit-identical** to not pre-cutting whenever ``newsnr_precut``
+        equals the driver's ``--newsnr-threshold``: the reweighted network SNR is
+        ``reweight_snr_by_null(newsnr(rho_coh, ...), ...) <= rho_coh`` (newsnr and
+        the null reweight are both non-increasing), so any trigger the driver's
+        ``reweighted_snr > --newsnr-threshold`` cut would later keep already
+        satisfies ``rho_coh > --newsnr-threshold`` -- the dropped triggers are
+        exactly those that cut would discard, and it runs before clustering either
+        way. ``0.0`` (default) disables the pre-cut, reproducing the previous
+        behaviour. On saturated data this collapses the auto-chi-square cost (the
+        dominant per-shard term: it ran on every coincidence-survivor) to the few
+        triggers that can actually survive.
+    precluster_window_k : np.ndarray (int) or None
+        Per-template clustering window in samples (length K). When given, the
+        coincident triggers are FindChirp-pre-clustered on ``rho_coh`` (one loudest
+        per window) BEFORE the auto-chi-square (:func:`precluster_on_rho_coh`), so
+        the auto-chi-square + reweight run on ~one candidate per window. NOT
+        bit-identical (the final cluster ranks on the reweighted SNR, not
+        ``rho_coh``) -- result-preserving to clustering tolerance; ``None``
+        (default) disables it. Applied after ``newsnr_precut``.
 
     Returns
     -------
@@ -888,6 +1423,53 @@ def coherent_tile_segment(
             if len(tlab) == 0:
                 return [None] * K
             _cbtoc('cb_null', _ts)
+
+    # --- Coherent-SNR pre-cut (BEFORE the auto-chi-square) -----------------
+    # Drop triggers that cannot clear the network --newsnr-threshold. The final
+    # reweighted network SNR is reweight_snr_by_null(newsnr(rho_coh, ...), ...) <=
+    # rho_coh (both steps non-increasing), so rho_coh > newsnr_precut is a
+    # necessary condition for survival -- dropping the rest is bit-identical to the
+    # driver's later `reweighted_snr > --newsnr-threshold` cut (which also runs
+    # before clustering), but skips the dominant per-shard cost: the
+    # auto-chi-square below, which otherwise runs on every coincidence-survivor.
+    # Single cut point for both paths (the GPU kernel already computed rho_coh; the
+    # host path computed it above). reweighted is set only on the GPU path.
+    if newsnr_precut > 0 and len(tlab):
+        kp = rho_coh > newsnr_precut
+        if not kp.all():
+            tlab = tlab[kp]
+            coinc_idx_flat = coinc_idx_flat[kp]
+            snr_flat = snr_flat[:, kp]
+            rho_coinc = rho_coinc[kp]
+            rho_coh = rho_coh[kp]
+            null = null[kp]
+            if reweighted is not None:
+                reweighted = reweighted[kp]
+            if len(tlab) == 0:
+                return [None] * K
+
+    # --- Pre-cluster on rho_coh (BEFORE the auto-chi-square) ---------------
+    # Optional, opt-in (MIFIR_PRECLUSTER): keep one loudest-rho_coh trigger per
+    # cluster window per template, so the auto-chi-square + reweight below run on
+    # ~one candidate per window instead of every coincident sample. Result-
+    # preserving to clustering tolerance, not bit-identical (see
+    # precluster_on_rho_coh). reweighted set only on the GPU path.
+    if precluster_window_k is not None and len(tlab):
+        _tpc = _cbtic()
+        kp = precluster_on_rho_coh(tlab, coinc_idx_flat, rho_coh,
+                                   precluster_window_k, K)
+        if not kp.all():
+            tlab = tlab[kp]
+            coinc_idx_flat = coinc_idx_flat[kp]
+            snr_flat = snr_flat[:, kp]
+            rho_coinc = rho_coinc[kp]
+            rho_coh = rho_coh[kp]
+            null = null[kp]
+            if reweighted is not None:
+                reweighted = reweighted[kp]
+            if len(tlab) == 0:
+                return [None] * K
+        _cbtoc('cb_precluster', _tpc)
     _ts = _cbtic()
 
     # --- network chisq + reweighting (chisq stubbed to 0) -----------------
@@ -913,6 +1495,19 @@ def coherent_tile_segment(
         ifo: (coinc_idx_flat + time_delay_idx_slide[ifo]) % wraparound[ifo]
         for ifo in instruments}
     _cbtoc('cb_reweight', _ts)
+
+    # --- Cheap auto-chi-square for the survivors (optional) ----------------
+    # No FFT: gather each survivor's strided SNR window and test its shape
+    # against the bank-stored template autocorrelation. Done over the whole tile
+    # at once; scattered per template below. The driver uses it (when present)
+    # for the reweight + the --newsnr-threshold cut.
+    auto_flat = auto_dof = None
+    if auto_chisq_cfg is not None and len(tlab):
+        _ts = _cbtic()
+        auto_flat, auto_dof = auto_chisq_tile(
+            instruments, tlab, snr_flat, det_frame_surv, wraparound, pool_len,
+            device_pools, get_series, K, auto_chisq_cfg)
+        _cbtoc('cb_autochisq', _ts)
 
     # --- Scatter the flat survivors back to per-template event dicts -------
     # tlab is sorted ascending -- it starts as repeat(arange(K), n_coinc) and the
@@ -942,5 +1537,11 @@ def coherent_tile_segment(
             'network_chisq': network_chisq[s0:s1],
             'num_events': int(s1 - s0),
         }
+        if auto_flat is not None:
+            out[k]['auto_chisq'] = {ifo: auto_flat[a][s0:s1]
+                                    for a, ifo in enumerate(instruments)}
+            out[k]['auto_chisq_dof'] = {
+                ifo: np.full(s1 - s0, auto_dof, dtype=np.int32)
+                for ifo in instruments}
     _cbtoc('cb_scatter', _ts)
     return out

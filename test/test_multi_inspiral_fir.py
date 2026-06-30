@@ -394,6 +394,157 @@ class TestFIRvsBruteMatchedFilter(unittest.TestCase):
         self.assertLess(phase_diff, 0.05,
                         f"FIR SNR phase at the brute peak off by {phase_diff:.3f} rad")
 
+    def test_power_chisq_matches_brute(self):
+        """The FIR path's lazy power chi-square
+        (pycbc.events.coherent_batch.power_chisq_at_triggers -- a direct
+        time-shift-and-sum at the trigger indices) must reproduce the
+        independent, FFT-based pycbc.vetoes.power_chisq of the same regenerated
+        fine template against the same data. This is the chi-square analogue of
+        the FIR-vs-brute SNR parity gate: a genuinely different code path
+        (power_chisq_at_points_from_precomputed vs power_chisq_from_precomputed)
+        computing the same statistic, so agreement validates the veto wiring."""
+        from pycbc.filter.matchedfilter import matched_filter_core
+        from pycbc.vetoes import power_chisq, SingleDetPowerChisq
+        from pycbc.types import FrequencySeries
+        from pycbc.events import coherent_batch as cohb
+        b = self._build()
+        if b is None:
+            self.skipTest("no ratio bank for the FIR-vs-brute chi-square test")
+        fine = b['fine']
+        delta_f = b['stilde'].delta_f
+        flen = len(b['stilde'])
+        # Match the brute chi-square's low cutoff to the template's own f_lower so
+        # both bin computations key off the same kmin (the chi-square is invariant
+        # to the upper edge -- the template, hence corr, is zero above end_idx).
+        flow = float(fine.f_lower)
+        num_bins = 16
+        # SingleDetPowerChisq eval()s its bins argument, so it takes a string,
+        # exactly as the driver hands it args.chisq_bins (argparse string);
+        # the free power_chisq() takes the int directly.
+        num_bins_arg = str(num_bins)
+        # A fresh flat PSD (used identically by both paths).
+        psd = FrequencySeries(np.ones(flen, dtype=np.float32), delta_f=delta_f)
+        # Data = the template buried in seeded Gaussian noise, so the chi-square
+        # is meaningfully non-zero across a spread of times (a noiseless template
+        # gives chi-square ~0 near the peak, a degenerate comparison).
+        rng = np.random.RandomState(20240601)
+        noise = (rng.standard_normal(flen)
+                 + 1j * rng.standard_normal(flen)).astype(np.complex64)
+        data = FrequencySeries(
+            (b['stilde'].numpy() * 6.0 + noise * 1.5).astype(np.complex64),
+            delta_f=delta_f, dtype=np.complex64)
+
+        # Reference: the FFT-path chi-square time series at every sample.
+        ref_ts = power_chisq(fine, data, num_bins, psd,
+                             low_frequency_cutoff=flow).numpy()
+        # Trigger indices: the matched-filter peak plus a spread of offsets.
+        total_snr, _, _ = matched_filter_core(
+            fine, data, psd=psd, low_frequency_cutoff=flow)
+        peak = int(np.argmax(np.abs(total_snr.numpy())))
+        offsets = np.array([0, 3, 11, 37, 101, 257, 700], dtype=np.int64)
+        idx = (peak + offsets) % len(total_snr)
+
+        pc = SingleDetPowerChisq(num_bins_arg)
+        fir_chisq, fir_dof = cohb.power_chisq_at_triggers(
+            pc, fine, data, psd, flow, idx)
+        ref_chisq = ref_ts[idx]
+
+        # Degrees of freedom == 2 * (#bins) - 2, where #bins is what pycbc's own
+        # bin computation yields for this template/PSD -- which can be < num_bins
+        # when the template cannot support that many equal-power bins, so derive
+        # the expectation from the actual bins rather than assuming num_bins.
+        from pycbc.vetoes.chisq import power_chisq_bins
+        nb = len(power_chisq_bins(fine, num_bins, psd, flow)) - 1
+        self.assertTrue(np.all(fir_dof == 2 * nb - 2),
+                        f"chisq dof {fir_dof} != {2 * nb - 2}")
+        # The statistic is genuinely exercised (not all ~0).
+        self.assertGreater(np.abs(ref_chisq).max(), 5.0,
+                           "reference chi-square never rises above noise -- "
+                           "test data is degenerate")
+        # Tight relative agreement where the chi-square is well above the
+        # float32 cancellation floor; absolute agreement everywhere.
+        big = np.abs(ref_chisq) > 5.0
+        rel = np.abs(fir_chisq[big] - ref_chisq[big]) / np.abs(ref_chisq[big])
+        print(f"  power chisq: FIR vs brute max rel err = {rel.max():.2e} "
+              f"over {big.sum()} points (dof={fir_dof[0]})")
+        self.assertLess(rel.max(), 3e-3,
+                        f"FIR power chi-square disagrees with brute: "
+                        f"FIR={fir_chisq}, brute={ref_chisq}")
+        self.assertTrue(np.allclose(fir_chisq, ref_chisq, rtol=3e-3, atol=0.1),
+                        f"FIR={fir_chisq}, brute={ref_chisq}")
+
+        # --chisq-bins 0 keeps the Phase-1 zero stub (no veto).
+        z, zdof = cohb.power_chisq_at_triggers(
+            SingleDetPowerChisq(0), fine, data, psd, flow, idx)
+        self.assertTrue(np.all(z == 0) and np.all(zdof == 1),
+                        "disabled power chi-square must return zeros/ones")
+
+    def test_auto_chisq_matches_brute(self):
+        """The cheap FIR auto-chi-square (coherent_batch.auto_chisq_at_triggers,
+        from the reconstructed SNR series + the bank-stored autocorrelation
+        window, NO search-time FFT) must reproduce pycbc.vetoes.autochisq's
+        autochisq_from_precomputed (the reference, which uses the full-length
+        autocorrelation). Same arithmetic, just vectorised + windowed."""
+        from pycbc.filter.matchedfilter import matched_filter_core
+        from pycbc.vetoes.autochisq import autochisq_from_precomputed
+        from pycbc.types import FrequencySeries
+        from pycbc.events import coherent_batch as cohb
+        b = self._build()
+        if b is None:
+            self.skipTest("no ratio bank for the FIR-vs-brute auto-chi-square test")
+        fine = b['fine']
+        delta_f = b['stilde'].delta_f
+        flen = len(b['stilde'])
+        flow = float(fine.f_lower)
+        psd = FrequencySeries(np.ones(flen, dtype=np.float32), delta_f=delta_f)
+        # Data = template + seeded noise, so the SNR series has a real chirp peak
+        # plus structure to exercise the auto-chi-square away from the peak.
+        rng = np.random.RandomState(13579)
+        noise = (rng.standard_normal(flen)
+                 + 1j * rng.standard_normal(flen)).astype(np.complex64)
+        data = FrequencySeries(
+            (b['stilde'].numpy() * 6.0 + noise * 1.5).astype(np.complex64),
+            delta_f=delta_f, dtype=np.complex64)
+
+        # Normalised complex SNR series (the de-chirp output the FIR path holds).
+        snr_ts, _, norm = matched_filter_core(
+            fine, data, psd=psd, low_frequency_cutoff=flow)
+        sn = (snr_ts.numpy() * norm).astype(np.complex64)
+
+        # Full-length autocorrelation (reference) + the compact stored window.
+        Pt, _, _ = matched_filter_core(
+            fine, fine, psd=psd, low_frequency_cutoff=flow)
+        Pt = Pt.numpy()
+        Pt = (Pt / Pt[0]).astype(np.complex64)
+        L = 128
+        acorr_win = np.concatenate([Pt[-L:], Pt[:L + 1]]).astype(np.complex64)
+
+        peak = int(np.argmax(np.abs(sn)))
+        idx = (peak + np.array([0, 4, 23, 77, 150], dtype=np.int64)) % len(sn)
+        stride, num_points = 2, 50  # stride*num_points = 100 <= L = 128
+
+        for oneside in (None, 'left', 'right'):
+            for twophase in (True, False):
+                ref_dof, ref = autochisq_from_precomputed(
+                    sn, sn, Pt, idx, stride=stride, num_points=num_points,
+                    oneside=oneside, twophase=twophase)
+                fir, fir_dof = cohb.auto_chisq_at_triggers(
+                    sn, acorr_win, idx, stride, num_points,
+                    oneside=oneside, twophase=twophase)
+                self.assertTrue(
+                    np.all(fir_dof == ref_dof),
+                    f"auto-chisq dof {fir_dof} != {ref_dof} "
+                    f"(oneside={oneside}, twophase={twophase})")
+                rel = np.abs(fir - ref) / np.maximum(np.abs(ref), 1.0)
+                self.assertLess(
+                    rel.max(), 1e-5,
+                    f"FIR auto-chisq disagrees with brute (oneside={oneside}, "
+                    f"twophase={twophase}): FIR={fir}, brute={ref}")
+        # Disabled (empty autocorr window) returns zeros.
+        z, zdof = cohb.auto_chisq_at_triggers(
+            sn, np.zeros(0, dtype=np.complex64), idx, stride, num_points)
+        self.assertTrue(np.all(z == 0), "empty autocorr must give zero auto-chisq")
+
 
 class TestParallelCoarseGen(unittest.TestCase):
     """Phase 2: the parallel coarse-template generation (worker + reconstruct)
@@ -821,6 +972,96 @@ class TestCoherentBatch(unittest.TestCase):
                     np.asarray(ref), np.asarray(got),
                     f"{instruments} min{min_nifos} trial{trial}")
 
+    def test_precluster_on_rho_coh_keeps_loudest_per_window(self):
+        """precluster_on_rho_coh keeps exactly the loudest-rho_coh trigger per
+        cluster window per template (FindChirp), mapping correctly through the
+        defensive sort. Concrete two-window case + a per-template-independent
+        case."""
+        from pycbc.events import coherent_batch as cb
+        # One template, two windows: times {0,1,2} (rho 5,9,6) and {100,101}
+        # (rho 8,7), window=10 -> keep the loudest of each window: idx 1 and 3.
+        tlab = np.array([0, 0, 0, 0, 0], dtype=np.int64)
+        times = np.array([0, 1, 2, 100, 101], dtype=np.int64)
+        rho = np.array([5., 9., 6., 8., 7.], dtype=np.float64)
+        win = np.array([10], dtype=np.int64)
+        keep = cb.precluster_on_rho_coh(tlab, times, rho, win, 1)
+        np.testing.assert_array_equal(
+            keep, np.array([False, True, False, True, False]))
+        # Unsorted input (times not ascending) must give the same result via the
+        # internal stable sort.
+        # perm -> times [100,0,101,2,1], rho [8,5,7,6,9]: window {0,1,2} keeps the
+        # rho=9 sample (now index 4), window {100,101} keeps the rho=8 (index 0).
+        perm = np.array([3, 0, 4, 2, 1])
+        keep_p = cb.precluster_on_rho_coh(tlab, times[perm], rho[perm], win, 1)
+        np.testing.assert_array_equal(keep_p, np.array(
+            [True, False, False, False, True]))
+        # Two templates clustered independently; window 0 keeps everything.
+        tlab2 = np.array([0, 0, 1, 1], dtype=np.int64)
+        t2 = np.array([0, 1, 0, 1], dtype=np.int64)
+        r2 = np.array([5., 9., 8., 7.], dtype=np.float64)
+        np.testing.assert_array_equal(
+            cb.precluster_on_rho_coh(tlab2, t2, r2, np.array([10, 10]), 2),
+            np.array([False, True, True, False]))
+        np.testing.assert_array_equal(
+            cb.precluster_on_rho_coh(tlab2, t2, r2, np.array([0, 0]), 2),
+            np.array([True, True, True, True]))
+
+    def test_precluster_keeps_loudest_and_is_subset(self):
+        """End-to-end through coherent_tile_segment: the pre-cluster (ON) survivor
+        set is a SUBSET of the no-pre-cluster (OFF) set, and within every template
+        the loudest-rho_coh coincident trigger is always kept -- so a clean loud
+        signal (a single dominant coherent peak) is never dropped. With a window
+        spanning the series the pre-cluster keeps exactly one (the global max
+        rho_coh) per template. Covers 2- and 3-detector networks."""
+        from pycbc.events import coherent_batch as cb
+        reduced_any = False
+        for instruments, nifo_sngl in ((['H1', 'L1'], 2),
+                                       (['H1', 'L1', 'V1'], 2)):
+            for seed in (1, 2, 3, 7, 11):
+                d = self._gen_tile(instruments, nifo_sngl, seed)
+                K, sigma_k, fp, fc = d['K'], d['sigma_k'], d['fp'], d['fc']
+                tdi, wrap, idx_tile = d['tdi'], d['wrap'], d['idx_tile']
+                snr_full_tile, coinc_thr = d['snr_full_tile'], d['coinc_thr']
+                nm, ng, ns = d['null_min'], d['null_grad'], d['null_step']
+                q, n = d['q'], d['n']
+
+                def get_series(k, ifo, _s=snr_full_tile):
+                    return _s[ifo][k]
+
+                common = (instruments, idx_tile, get_series, sigma_k, fp, fc,
+                          tdi, tdi, wrap, nifo_sngl, coinc_thr, 'standard',
+                          True, nm, ng, ns, q, n)
+                off = cb.coherent_tile_segment(*common)
+                # Window spans the whole series -> one survivor (global max
+                # rho_coh) per template.
+                big = np.full(K, d['L'], dtype=np.int64)
+                on = cb.coherent_tile_segment(*common, precluster_window_k=big)
+
+                for k in range(K):
+                    o, nn = off[k], on[k]
+                    if o is None:
+                        self.assertIsNone(nn)
+                        continue
+                    self.assertIsNotNone(nn)
+                    # Subset: every ON coinc_idx is an OFF coinc_idx.
+                    self.assertTrue(set(nn['coinc_idx'].tolist())
+                                    .issubset(set(o['coinc_idx'].tolist())))
+                    # Loudest-rho_coh OFF trigger is kept by the pre-cluster.
+                    imax = int(np.argmax(o['rho_coh']))
+                    self.assertIn(int(o['coinc_idx'][imax]),
+                                  nn['coinc_idx'].tolist(),
+                                  f"{instruments} seed{seed} tmpl{k}: pre-cluster "
+                                  f"dropped the loudest-rho_coh trigger")
+                    # Window spans the series -> exactly one survivor, the max.
+                    self.assertEqual(nn['num_events'], 1)
+                    self.assertAlmostEqual(float(nn['rho_coh'][0]),
+                                           float(o['rho_coh'][imax]), places=5)
+                    if o['num_events'] > 1:
+                        reduced_any = True
+        self.assertTrue(reduced_any, "pre-cluster never reduced -- vacuous")
+        print("  pre-cluster: subset + loudest-rho_coh preserved, "
+              "single-window collapses to the global max")
+
     def test_coherent_batch_matches_serial(self):
         """2-detector standard projection, with and without the null cut, over
         several random seeds -- every template's batched result is bit-identical
@@ -854,6 +1095,151 @@ class TestCoherentBatch(unittest.TestCase):
         for seed in (1, 2, 3, 7, 11):
             self._run_case(['H1'], 1, 'standard', True, seed)
             self._run_case(['H1'], 1, 'standard', False, seed)
+
+    def test_newsnr_precut_bit_identical(self):
+        """The rho_coh pre-cut (coherent_tile_segment(newsnr_precut=T)) drops only
+        coincident triggers the network --newsnr-threshold cut would discard
+        anyway. The reweighted network SNR is
+        reweight_snr_by_null(newsnr(rho_coh, ...), ...) <= rho_coh (both steps are
+        non-increasing), so every trigger with reweighted_snr > T already has
+        rho_coh > T. Hence applying the same reweighted_snr > T cut the driver
+        applies, the pre-cut and no-pre-cut survivor sets are bit-for-bit
+        identical -- the pre-cut only moves that cut earlier (so the expensive
+        auto-chi-square never runs on triggers that can't survive). The cut keys
+        on the NETWORK rho_coh, never a single detector's SNR, so a coherent
+        trigger built from individually weak single-detector SNRs is kept; this is
+        the sensitivity guard. Covers 1-, 2- and 3-detector networks."""
+        from pycbc.events import coherent_batch as cb
+        T = 6.0
+        per_keys = ('coinc_idx', 'rho_coh', 'null', 'rho_coinc',
+                    'reweighted_snr', 'network_chisq')
+
+        def final_cut(ev):
+            # The driver's pre-write cut: keep reweighted_snr > T (None if empty).
+            if ev is None:
+                return None
+            keep = ev['reweighted_snr'] > T
+            if not keep.any():
+                return None
+            return keep
+
+        removed_total = 0
+        kept_total = 0
+        for instruments, nifo_sngl in ((['H1', 'L1'], 2),
+                                       (['H1', 'L1', 'V1'], 2),
+                                       (['H1'], 1)):
+            for seed in (1, 2, 3, 7, 11):
+                d = self._gen_tile(instruments, nifo_sngl, seed)
+                K, sigma_k, fp, fc = d['K'], d['sigma_k'], d['fp'], d['fc']
+                tdi, wrap, idx_tile = d['tdi'], d['wrap'], d['idx_tile']
+                snr_full_tile, coinc_thr = d['snr_full_tile'], d['coinc_thr']
+                null_min, null_grad, null_step = (d['null_min'], d['null_grad'],
+                                                  d['null_step'])
+                q, n = d['q'], d['n']
+
+                def get_series(k, ifo, _s=snr_full_tile):
+                    return _s[ifo][k]
+
+                common = (instruments, idx_tile, get_series, sigma_k, fp, fc,
+                          tdi, tdi, wrap, nifo_sngl, coinc_thr, 'standard',
+                          True, null_min, null_grad, null_step, q, n)
+                off = cb.coherent_tile_segment(*common, newsnr_precut=0.0)
+                on = cb.coherent_tile_segment(*common, newsnr_precut=T)
+
+                for k in range(K):
+                    o, nn = off[k], on[k]
+                    # The pre-cut never adds triggers and only drops rho_coh <= T.
+                    if nn is not None:
+                        self.assertTrue(
+                            (nn['rho_coh'] > T).all(),
+                            f"{instruments} seed{seed} tmpl{k}: pre-cut kept "
+                            f"a rho_coh <= T trigger")
+                        self.assertIsNotNone(
+                            o, f"{instruments} seed{seed} tmpl{k}: pre-cut "
+                            f"produced events the no-pre-cut path did not")
+                    # Apply the driver's reweighted_snr > T cut to both, then the
+                    # survivor sets must be bit-for-bit identical.
+                    ko = final_cut(o)
+                    kn = final_cut(nn)
+                    if ko is None:
+                        self.assertIsNone(
+                            kn, f"{instruments} seed{seed} tmpl{k}: pre-cut has "
+                            f"final survivors but no-pre-cut has none")
+                        continue
+                    self.assertIsNotNone(
+                        kn, f"{instruments} seed{seed} tmpl{k}: no-pre-cut has "
+                        f"final survivors but pre-cut has none")
+                    for key in per_keys:
+                        np.testing.assert_array_equal(
+                            o[key][ko], nn[key][kn],
+                            f"{instruments} seed{seed} tmpl{k}: {key}")
+                    kept_total += int(ko.sum())
+                    # Count triggers the pre-cut removed before the final cut.
+                    n_off = 0 if o is None else len(o['rho_coh'])
+                    n_on = 0 if nn is None else len(nn['rho_coh'])
+                    removed_total += n_off - n_on
+
+        # Not vacuous: the pre-cut must actually have removed sub-threshold
+        # triggers AND real survivors must remain.
+        self.assertGreater(kept_total, 0, "no final survivors in any case")
+        self.assertGreater(removed_total, 0,
+                           "pre-cut removed nothing -- test is vacuous")
+        print(f"  newsnr pre-cut: kept {kept_total} final survivors, pre-cut "
+              f"dropped {removed_total} sub-threshold triggers, all identical")
+
+    def test_accumulate_and_cluster_carries_chisq(self):
+        """accumulate_and_cluster must carry the optional per-detector chisq /
+        chisq_dof through clustering, aligned with the surviving events, so the
+        FIR driver's stored per-detector chi-square column matches the clustered
+        trigger set. No ratio bank needed (pure clustering logic)."""
+        from pycbc.events import coherent_batch as cb
+        instruments = ['H1', 'L1']
+
+        def mkseg(net_time, rew, chisq_h, chisq_l):
+            n = len(net_time)
+            return {
+                'net_time': np.array(net_time, dtype=np.int64),
+                'rew': np.array(rew, dtype=np.float32),
+                'rho_coh': np.array(rew, dtype=np.float64),
+                'null': np.zeros(n),
+                'net_chisq': np.zeros(n),
+                'ifo_time': {ifo: np.array(net_time, dtype=np.int64)
+                             for ifo in instruments},
+                'ifo_snr': {ifo: np.arange(n, dtype=np.complex64)
+                            for ifo in instruments},
+                'chisq': {'H1': np.array(chisq_h, dtype=np.float32),
+                          'L1': np.array(chisq_l, dtype=np.float32)},
+                'chisq_dof': {ifo: np.full(n, 30, dtype=np.int32)
+                              for ifo in instruments},
+            }
+
+        # Two events 5 samples apart, window 50: the louder (rew=9) survives and
+        # must carry ITS chi-square (2.0 / 4.0), not the quieter event's.
+        seg = mkseg([100, 105], [5.0, 9.0], [1.0, 2.0], [3.0, 4.0])
+        cum = cb.accumulate_and_cluster(None, seg, 50, instruments)
+        self.assertEqual(len(cum['net_time']), 1)
+        self.assertEqual(int(cum['net_time'][0]), 105)
+        self.assertAlmostEqual(float(cum['chisq']['H1'][0]), 2.0)
+        self.assertAlmostEqual(float(cum['chisq']['L1'][0]), 4.0)
+        self.assertEqual(int(cum['chisq_dof']['H1'][0]), 30)
+
+        # No clustering (window 0): chi-square is concatenated in event order
+        # across the two accumulated segments.
+        seg2 = mkseg([200, 260], [4.0, 4.0], [7.0, 8.0], [9.0, 10.0])
+        cum0 = cb.accumulate_and_cluster(None, seg, 0, instruments)
+        cum0 = cb.accumulate_and_cluster(cum0, seg2, 0, instruments)
+        self.assertEqual(len(cum0['net_time']), 4)
+        np.testing.assert_array_equal(cum0['chisq']['H1'],
+                                      np.array([1.0, 2.0, 7.0, 8.0],
+                                               dtype=np.float32))
+
+        # Backward compatible: segments without chisq still cluster (the key is
+        # simply absent from the result).
+        plain = {k: v for k, v in seg.items()
+                 if k not in ('chisq', 'chisq_dof')}
+        cum_plain = cb.accumulate_and_cluster(None, plain, 50, instruments)
+        self.assertNotIn('chisq', cum_plain)
+        self.assertEqual(len(cum_plain['net_time']), 1)
 
     def _run_gpu_vs_host_case(self, instruments, nifo_sngl_thr, seed):
         """Run the SAME random tile through the GPU coherent-math kernel
@@ -928,6 +1314,93 @@ class TestCoherentBatch(unittest.TestCase):
             self.skipTest("GPU coherent-math kernel only runs under --scheme cuda")
         for seed in (1, 2, 3, 7, 11):
             self._run_gpu_vs_host_case(['H1', 'L1', 'V1'], 2, seed)
+
+    def _make_autocorr(self, K, Lhalf, seed):
+        """A valid per-template autocorrelation window (K, 2*Lhalf+1) complex64:
+        lag 0 == 1, off-centre |h| < 1 (so chisq_norm = 1 - |h|^2 > 0)."""
+        rng = np.random.RandomState(seed + 99)
+        w = 2 * Lhalf + 1
+        mag = rng.uniform(0.0, 0.55, size=(K, w)).astype(np.float32)
+        ph = rng.uniform(0, 2 * np.pi, size=(K, w)).astype(np.float32)
+        ac = (mag * np.exp(1j * ph)).astype(np.complex64)
+        ac[:, Lhalf] = 1.0 + 0j
+        return ac
+
+    def test_auto_chisq_gpu_matches_host(self):
+        """The fused on-device auto-chi-square kernel (auto_chisq_gpu /
+        auto_chisq_tile_kernel) agrees with the legacy gather-to-host + numpy path
+        (auto_chisq_from_windows) to ~1e-4. Both run on the SAME GPU coherent path
+        (identical float32 trigger set + identical device SNR pool), so this
+        isolates the kernel's per-lag chi-square arithmetic from everything else;
+        toggled by MIFIR_AUTOCHISQ_GPU. CUDA-only. Covers 2- and 3-detector."""
+        if _scheme != 'cuda':
+            self.skipTest("GPU auto-chi-square kernel only runs under --scheme cuda")
+        import os
+        from pycbc.events import coherent_batch as cb
+        from pycbc.types import Array
+        Lhalf = 32
+        auto_base = dict(stride=2, num_points=10, oneside=None,
+                         twophase=True, maxvalued=False)
+        prev = os.environ.get("MIFIR_AUTOCHISQ_GPU")
+        n_checked = 0
+        try:
+            for instruments, nsngl in ((['H1', 'L1'], 2),
+                                       (['H1', 'L1', 'V1'], 2)):
+                for seed in (1, 2, 3):
+                    d = self._gen_tile(instruments, nsngl, seed)
+                    K, L, sigma_k = d['K'], d['L'], d['sigma_k']
+                    fp, fc, tdi, wrap = d['fp'], d['fc'], d['tdi'], d['wrap']
+                    idx_tile, snr_full_tile = d['idx_tile'], d['snr_full_tile']
+                    nm, ngr, ns = d['null_min'], d['null_grad'], d['null_step']
+                    q, n = d['q'], d['n']
+                    auto_cfg = dict(autocorr=self._make_autocorr(K, Lhalf, seed),
+                                    **auto_base)
+
+                    def get_series(k, ifo, _s=snr_full_tile):
+                        return _s[ifo][k]
+
+                    args = (instruments, idx_tile, get_series, sigma_k, fp, fc,
+                            tdi, tdi, wrap, nsngl, 0.0, 'standard', False,
+                            nm, ngr, ns, q, n)
+                    with _context:
+                        pools = {ifo: Array(np.concatenate(
+                                    [snr_full_tile[ifo][k] for k in range(K)]
+                                 ).astype(np.complex64)).data
+                                 for ifo in instruments}
+                        os.environ["MIFIR_AUTOCHISQ_GPU"] = "1"
+                        gpu = cb.coherent_tile_segment(
+                            *args, device_pools=pools, pool_len=L,
+                            auto_chisq_cfg=auto_cfg)
+                        os.environ["MIFIR_AUTOCHISQ_GPU"] = "0"
+                        leg = cb.coherent_tile_segment(
+                            *args, device_pools=pools, pool_len=L,
+                            auto_chisq_cfg=auto_cfg)
+                    for k in range(K):
+                        g, h = gpu[k], leg[k]
+                        if h is None:
+                            self.assertIsNone(g)
+                            continue
+                        self.assertIsNotNone(g)
+                        self.assertIn('auto_chisq', g)
+                        for ifo in instruments:
+                            np.testing.assert_allclose(
+                                g['auto_chisq'][ifo], h['auto_chisq'][ifo],
+                                rtol=1e-4, atol=1e-4,
+                                err_msg=f"{instruments} seed{seed} tmpl{k} "
+                                        f"auto_chisq {ifo} GPU vs host")
+                            self.assertTrue(
+                                np.all(g['auto_chisq_dof'][ifo]
+                                       == h['auto_chisq_dof'][ifo]),
+                                f"{instruments} tmpl{k} dof {ifo}")
+                        n_checked += 1
+        finally:
+            if prev is None:
+                os.environ.pop("MIFIR_AUTOCHISQ_GPU", None)
+            else:
+                os.environ["MIFIR_AUTOCHISQ_GPU"] = prev
+        self.assertGreater(n_checked, 0, "no template exercised the auto-chi-square")
+        print(f"  GPU auto-chi-square kernel parity: {n_checked} template-cases "
+              "agree with the host path to ~1e-4")
 
 
 if __name__ == '__main__':
