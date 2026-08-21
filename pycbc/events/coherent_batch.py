@@ -40,6 +40,7 @@ the statistic math is batched here.
 """
 import os
 import time
+import logging
 
 import numpy as np
 
@@ -428,6 +429,9 @@ def coherent_math_gpu(pool0, pool1, gidx0, gidx1, proj_flat, tlab,
     """
     import pycuda.gpuarray as gpuarray
     n = gidx0.size
+    if n > (1 << 22):
+        logging.info("coherent_math_gpu: %d coincident triggers in tile "
+                     "(~%.2f GB transient device memory)", n, n * 52 / 2**30)
     g0 = gpuarray.to_gpu(np.ascontiguousarray(gidx0, dtype=np.int32))
     g1 = gpuarray.to_gpu(np.ascontiguousarray(gidx1, dtype=np.int32))
     pj = gpuarray.to_gpu(np.ascontiguousarray(proj_flat, dtype=np.float32))
@@ -476,6 +480,9 @@ def coherent_math_gpu_3det(pool0, pool1, pool2, gidx0, gidx1, gidx2, proj_flat,
     """
     import pycuda.gpuarray as gpuarray
     n = gidx0.size
+    if n > (1 << 22):
+        logging.info("coherent_math_gpu_3det: %d coincident triggers in tile "
+                     "(~%.2f GB transient device memory)", n, n * 72 / 2**30)
     g0 = gpuarray.to_gpu(np.ascontiguousarray(gidx0, dtype=np.int32))
     g1 = gpuarray.to_gpu(np.ascontiguousarray(gidx1, dtype=np.int32))
     g2 = gpuarray.to_gpu(np.ascontiguousarray(gidx2, dtype=np.int32))

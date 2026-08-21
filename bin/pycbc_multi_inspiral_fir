@@ -51,6 +51,7 @@ coherent/coincident/null SNR machinery (the correctness gate against brute
 force) is exact.
 """
 
+import gc
 import logging
 import os
 import time
@@ -499,6 +500,33 @@ with ctx:
     # visible before batching. Off by default; the _tic/_toc helpers are no-ops
     # when off (a branch + a 0.0 return), so production is unaffected.
     _coh_profile = bool(int(os.environ.get("MIFIR_COH_PROFILE", "0")))
+    # How often (in coarse groups) to run the explicit gc pass that frees
+    # cycle-held device memory (see the collect call in the coarse loop).
+    _gc_every = max(1, int(os.environ.get("MIFIR_GC_EVERY", "25")))
+    # Leak diagnostics: every N coarse groups, census the live device arrays
+    # (count/bytes by size, referrer types of the largest) so a GPU memory
+    # leak can be attributed to its holder. 0 (default) disables.
+    _mem_census_every = int(os.environ.get("MIFIR_MEM_CENSUS", "0"))
+
+    def _device_array_census(tag):
+        import collections
+        from pycuda.gpuarray import GPUArray
+        objs = [o for o in gc.get_objects() if isinstance(o, GPUArray)]
+        total = sum(o.nbytes for o in objs)
+        by_size = collections.Counter(o.nbytes for o in objs)
+        logging.info("MEM CENSUS [%s]: %d live GPUArrays, %.2f GB total; "
+                     "by size: %s", tag, len(objs), total / 2**30,
+                     dict(by_size.most_common(8)))
+        # referrer type histogram for the most numerous large size class
+        big = [s for s, c in by_size.most_common() if s >= 2**20]
+        if big:
+            s0 = max(big, key=lambda s: s * by_size[s])
+            sample = [o for o in objs if o.nbytes == s0][:5]
+            for o in sample[:2]:
+                rtypes = collections.Counter(
+                    type(r).__name__ for r in gc.get_referrers(o))
+                logging.info("MEM CENSUS [%s]: referrers of a %d-byte "
+                             "GPUArray: %s", tag, s0, dict(rtypes))
 
     def _tic():
         return time.time() if _coh_profile else 0.0
@@ -1396,7 +1424,8 @@ with ctx:
                  'coh_null': 0.0, 'coh_chisqrw': 0.0, 'coh_accum': 0.0,
                  # coh_accum sub-split (batched path): output-dict build vs the
                  # per-ifo add vs the network add.
-                 'acc_build': 0.0, 'acc_ifo': 0.0, 'acc_net': 0.0}
+                 'acc_build': 0.0, 'acc_ifo': 0.0, 'acc_net': 0.0,
+                 'gc': 0.0}
 
         # --- Parallel coarse-template generation (Phase 2) ---------------
         # The CPU coarse generation is offloaded to a worker Pool
@@ -1431,6 +1460,23 @@ with ctx:
 
         # Loop over coarse references; reconstruct fine-template SNR from each.
         for c_num, coarse_idx in enumerate(coarse_list):
+            # Periodic explicit cycle collection: cheap insurance that any
+            # cycle-held device buffers are freed promptly (the collector's
+            # allocation-count heuristic is blind to GPU memory). NOTE: this
+            # does NOT fix the known ~5-13 MB/coarse-group GPU memory drift --
+            # that consumption is invisible to the Python object graph (live
+            # GPUArray census stays constant while mem_get_info free falls;
+            # see MIFIR_MEM_CENSUS) and is still undiagnosed. Long runs on
+            # trigger-rich data exhaust the GPU after a few thousand coarse
+            # groups; resubmission resumes via the per-shard idempotent skip.
+            if on_cuda and c_num % _gc_every == 0:
+                _tgc = time.time()
+                gc.collect()
+                _prof['gc'] += time.time() - _tgc
+            if (on_cuda and _mem_census_every
+                    and c_num % _mem_census_every == 0):
+                _device_array_census("shard %d coarse %d"
+                                     % (shard_idx + 1, c_num + 1))
             _t0 = time.time()
             if coarse_pool is not None:
                 fd, attrs = coarse_futs.pop(c_num).get()
@@ -1460,8 +1506,14 @@ with ctx:
             sig_rescales = np.asarray(bank.sigma_rescale(
                 fine_indices, method=args.template_normalization_method),
                 dtype=np.float64)
-            logging.info("Coarse %d/%d (idx %d): %d fine templates",
-                         c_num + 1, n_coarse, coarse_idx, n_fine)
+            if on_cuda:
+                logging.info("Coarse %d/%d (idx %d): %d fine templates "
+                             "[GPU free %.2f GB]",
+                             c_num + 1, n_coarse, coarse_idx, n_fine,
+                             _drv.mem_get_info()[0] / 2**30)
+            else:
+                logging.info("Coarse %d/%d (idx %d): %d fine templates",
+                             c_num + 1, n_coarse, coarse_idx, n_fine)
 
             # Reference SNR once per (segment, detector) (kept on the device
             # under CUDA), plus a per-(segment, detector) block-FFT cache reused

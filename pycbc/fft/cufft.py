@@ -55,7 +55,7 @@ def _get_fwd_plan(itype, otype, inlen, batch=1):
         theplan = _forward_plans[(itype, otype, inlen, batch)]
     except KeyError:
         theplan = cu_fft.Plan((inlen,), itype, otype, batch=batch)
-        _forward_plans.update({(itype, otype, inlen) : theplan })
+        _forward_plans[(itype, otype, inlen, batch)] = theplan
 
     return theplan
 
@@ -66,7 +66,7 @@ def _get_inv_plan(itype, otype, outlen, batch=1):
         theplan = _reverse_plans[(itype, otype, outlen, batch)]
     except KeyError:
         theplan = cu_fft.Plan((outlen,), itype, otype, batch=batch)
-        _reverse_plans.update({(itype, otype, outlen) : theplan })
+        _reverse_plans[(itype, otype, outlen, batch)] = theplan
 
     return theplan
 
